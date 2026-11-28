@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import io
 import os
 import re
 import secrets
@@ -11,7 +12,8 @@ from urllib.parse import urlencode
 
 import requests
 from discord import app_commands
-from flask import Response, abort, jsonify, make_response, redirect, request, session
+from PIL import Image
+from flask import Response, abort, jsonify, make_response, redirect, request, send_file, session
 
 API = "https://discord.com/api/v10"
 CLIENT_ID = os.getenv("CLIENT_ID", "")
@@ -21,11 +23,48 @@ REDIRECT_URI = os.getenv("REDIRECT_URI", "")
 STYLE_KEYS = {"panel_title": 100, "panel_description": 2000, "panel_color": 7, "panel_image": 400,
               "panel_footer": 100, "ticket_title": 100, "ticket_description": 2000, "ticket_color": 7,
               "ticket_image": 400, "select_placeholder": 100}
-W_BOOL = ("enabled", "dm_enabled", "leave_enabled")
-W_ID = ("channel", "leave_channel", "autorole")
-W_STR = {"content": 200, "title": 100, "description": 2000, "color": 7, "footer": 100, "image": 400,
-         "thumbnail": 400, "dm_title": 100, "dm_description": 2000, "leave_title": 100,
-         "leave_description": 2000, "leave_color": 7}
+W_BOOL = ("enabled", "dm_enabled", "leave_enabled", "card_enabled")
+W_ID = ("channel", "leave_channel")
+W_STR = {"content": 200, "title": 100, "description": 2000, "color": 7, "footer": 100, "dm_title": 100,
+         "dm_description": 2000, "leave_title": 100, "leave_description": 2000, "leave_color": 7,
+         "card_title": 100, "card_subtitle": 100}
+
+
+UPLOAD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
+BASE = REDIRECT_URI.rsplit("/callback", 1)[0]
+NAME_RE = r"\d+_[0-9a-f]{16}\.(png|jpg|gif|webp)"
+MIME = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
+
+
+def sniff(b):
+    if b.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if b.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if b.startswith(b"GIF8"):
+        return "gif"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "webp"
+
+
+def upload_path(url):
+    """Chemin local d'une image importée via le dashboard (None si invalide)."""
+    if not url or not url.startswith(BASE + "/img/"):
+        return None
+    name = url.rsplit("/", 1)[1]
+    p = os.path.join(UPLOAD_DIR, name)
+    return p if re.fullmatch(NAME_RE, name) and os.path.isfile(p) else None
+
+
+def uploaded(v):
+    return v if upload_path(v) else ""
+
+
+def num(v, lo, hi, default):
+    try:
+        return max(lo, min(hi, int(v)))
+    except (TypeError, ValueError):
+        return default
 
 
 PERMS = 1099914407030   # permissions minimales demandées au bot (pas Administrateur)
@@ -56,7 +95,7 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
     app.secret_key = os.getenv("SECRET_KEY") or secrets.token_hex(32)
     app.config.update(SESSION_COOKIE_NAME="__Host-eclipse" if https else "eclipse", SESSION_COOKIE_SAMESITE="Lax",
                       SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=https,
-                      PERMANENT_SESSION_LIFETIME=timedelta(hours=8), MAX_CONTENT_LENGTH=256 * 1024)
+                      PERMANENT_SESSION_LIFETIME=timedelta(hours=8), MAX_CONTENT_LENGTH=3 * 1024 * 1024)
 
     @app.before_request
     def protect():
@@ -161,6 +200,37 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
     def index():
         return Response(PAGE, mimetype="text/html")
 
+    @app.get("/img/<name>")
+    def serve_img(name):
+        p = os.path.join(UPLOAD_DIR, name)
+        if not re.fullmatch(NAME_RE, name) or not os.path.isfile(p):
+            abort(404)
+        r = send_file(p, mimetype=MIME[name.rsplit(".", 1)[1]])
+        r.headers["Cache-Control"] = "public, max-age=86400"
+        return r
+
+    @app.post("/api/g/<gid>/upload")
+    def api_upload(gid):
+        g = guard(gid)
+        if limited(("up", session["u"]["id"]), 10):
+            fail("Trop d'envois, patiente un peu", 429)
+        data = request.get_data()
+        ext = sniff(data[:16])
+        try:
+            im = Image.open(io.BytesIO(data))
+            ok = bool(ext) and len(data) <= 2 * 1024 * 1024 and im.width * im.height <= 25_000_000
+        except Exception:
+            ok = False
+        if not ok:
+            fail("Image PNG, JPG, GIF ou WEBP de 2 Mo maximum", 400)
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        if len([f for f in os.listdir(UPLOAD_DIR) if f.startswith(f"{g.id}_")]) >= 30:
+            fail("Limite de 30 images atteinte pour ce serveur", 400)
+        name = f"{g.id}_{secrets.token_hex(8)}.{ext}"
+        with open(os.path.join(UPLOAD_DIR, name), "wb") as f:
+            f.write(data)
+        return jsonify(url=f"{BASE}/img/{name}")
+
     # ---------- API ----------
     @app.route("/api/me")
     def api_me():
@@ -183,6 +253,8 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
         w = dict(c["welcome"])
         for k in W_ID:
             w[k] = st(w.get(k))
+        for k in ("autoroles", "bot_roles"):
+            w[k] = [str(i) for i in w.get(k, [])]
         return jsonify(
             name=g.name, icon=g.icon.url if g.icon else None,
             channels=[{"id": str(x.id), "name": "#" + x.name} for x in g.text_channels],
@@ -194,7 +266,9 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
                   "ticket_style": c["ticket_style"],
                   "ticket_reasons": [dict(r, roles=[str(i) for i in r.get("roles", [])]) for r in c["ticket_reasons"]],
                   "welcome": w,
-                  "perms": {k: [str(i) for i in v.get("roles", [])] for k, v in c["perms"].items()}})
+                  "perms": {k: [str(i) for i in v.get("roles", [])] for k, v in c["perms"].items()},
+                  "log_channel": st(c["log_channel"]), "modules": {k: v["level"] for k, v in c["modules"].items()},
+                  "invites": {"config": c["invites"]["config"], "style": c["invites"]["style"]}})
 
     @app.post("/api/g/<gid>/panel")
     def api_panel(gid):
@@ -224,7 +298,8 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
             st = d.get("style") or {}
             for k, n in STYLE_KEYS.items():
                 if k in st:
-                    c["ticket_style"][k] = color(s(st[k], n), c["ticket_style"][k]) if k.endswith("color") else s(st[k], n)
+                    c["ticket_style"][k] = (color(s(st[k], n), c["ticket_style"][k]) if k.endswith("color")
+                                            else uploaded(st[k]) if k.endswith("image") else s(st[k], n))
             reasons, used = [], set()
             for r in (d.get("reasons") or [])[:25]:
                 rid = re.sub(r"[^a-z0-9]", "", s(r.get("id"), 12).lower()) or uuid.uuid4().hex[:8]
@@ -239,10 +314,20 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
             for k in W_BOOL:
                 w[k] = bool(d.get(k))
             safe = {r.id for r in g.roles if r < g.me.top_role and not any(getattr(r.permissions, x) for x in DANGER)}
+            lists = {}
+            for k in ("autoroles", "bot_roles"):
+                want = ids(d.get(k), roles)
+                lists[k] = [i for i in want if i in safe]
+                if len(lists[k]) < len(want):
+                    fail("Certains rôles sont refusés : au-dessus du bot ou permissions sensibles", 400)
+            w.update(lists)
+            w["autorole"] = None
             for k in W_ID:
-                w[k] = one(d.get(k), safe if k == "autorole" else chans)
-                if k == "autorole" and d.get(k) and w[k] is None:
-                    fail("Rôle automatique refusé : il est au-dessus du bot ou possède des permissions sensibles", 400)
+                w[k] = one(d.get(k), chans)
+            w["image"] = uploaded(d.get("image"))
+            w["card_bg"] = uploaded(d.get("card_bg"))
+            th = d.get("thumbnail")
+            w["thumbnail"] = th if th in ("avatar", "serveur", "aucune") or upload_path(th) else "avatar"
             for k, n in W_STR.items():
                 if k in d:
                     w[k] = color(s(d[k], n), w[k]) if k.endswith("color") or k == "color" else s(d[k], n)
@@ -251,10 +336,26 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
                 fail("Seul un administrateur peut modifier les permissions des commandes", 403)
             names = {x.qualified_name for x in bot.tree.walk_commands()}
             c["perms"] = {k: {"roles": r} for k, v in d.items() if k in names and (r := ids(v, roles))}
+        elif section == "protect":
+            for k in c["modules"]:
+                if d.get(k) in ("off", "faible", "moyen", "fort"):
+                    c["modules"][k]["level"] = d[k]
+        elif section == "invites":
+            cf, ic = d.get("config") or {}, c["invites"]["config"]
+            ic["enabled"], ic["similar_check"] = bool(cf.get("enabled")), bool(cf.get("similar_check"))
+            ic["min_age_days"], ic["similarity"] = num(cf.get("min_age_days"), 0, 365, 7), num(cf.get("similarity"), 50, 100, 80)
+            sl, sc = d.get("style") or {}, c["invites"]["style"]
+            for k, n in {"title": 100, "description": 1000, "color": 7, "line": 300, "footer": 100}.items():
+                if k in sl:
+                    sc[k] = color(s(sl[k], n), sc[k]) if k == "color" else s(sl[k], n)
+            sc["image"] = uploaded(sl.get("image"))
+            sc["thumbnail"] = sl.get("thumbnail") if sl.get("thumbnail") in ("serveur", "aucune") or upload_path(sl.get("thumbnail")) else "serveur"
+        elif section == "general":
+            c["log_channel"], c["staff_role"] = one(d.get("log_channel"), chans), one(d.get("staff_role"), roles)
         else:
             fail("Section inconnue", 404)
         save()
-        audit(g, {"tickets": "tickets", "welcome": "bienvenue", "perms": "permissions des commandes"}.get(section, section))
+        audit(g, {"tickets": "tickets", "welcome": "bienvenue / rôles auto", "perms": "permissions des commandes", "protect": "protections", "invites": "invitations", "general": "général"}.get(section, section))
         return jsonify(ok=True)
 
 
@@ -280,6 +381,7 @@ input:focus,textarea:focus,select:focus{outline:0;border-color:#ff3d81}.grid{dis
 .chip{border:1px solid var(--c);color:var(--c);border-radius:99px;padding:2px 10px;font-size:13px}.chip b{cursor:pointer;margin-left:6px}.chips select{padding:3px 8px;font-size:13px}
 .sw{flex-direction:row;align-items:center;gap:10px;color:var(--tx)}.sw input{width:18px;height:18px;accent-color:#ff3d81}table{width:100%;border-collapse:collapse}td{padding:10px 8px;border-top:1px solid var(--line);vertical-align:top}
 code{color:#ff9a3c}.req{font-size:12px;color:var(--mut)}#toast{position:fixed;bottom:24px;right:24px;background:#16a34a;padding:12px 18px;border-radius:12px;opacity:0;transition:.3s;pointer-events:none}#toast.show{opacity:1}#toast.bad{background:#dc2626}
+.pv{max-height:90px;border-radius:8px;margin:4px 0;align-self:flex-start}.up{display:flex;gap:8px;align-items:center}
 @media(max-width:760px){.layout{grid-template-columns:1fr}aside{flex-direction:row;flex-wrap:wrap;position:static}.grid,.grid3{grid-template-columns:1fr}}
 </style></head><body>
 <header class="top"><a class="logo" href="/"><i class="orb"></i>ECLIPSE</a><div id="user"></div></header><main id="app"></main><div id="toast"></div>
@@ -303,23 +405,31 @@ function tTickets(){const c=G.conf;return `
 ${c.ticket_reasons.map((r,i)=>`<div class="reason"><div class="grid3">${inp('ticket_reasons.'+i+'.emoji','Émoji')}${inp('ticket_reasons.'+i+'.label','Nom de la raison')}${inp('ticket_reasons.'+i+'.description','Description')}</div>
 <label>Rôles qui peuvent voir et gérer les tickets de cette raison</label>${chips('ticket_reasons.'+i+'.roles')}<button class="ghost" onclick="G.conf.ticket_reasons.splice(${i},1);render()">Supprimer</button></div>`).join('')||'<p class="req">Aucune raison : le panneau affichera « Support ».</p>'}
 <button class="ghost" onclick="G.conf.ticket_reasons.push({id:'',label:'Nouvelle raison',emoji:'❓',description:'',roles:[]});render()">+ Ajouter une raison</button></div>
-<div class="card"><h3>Apparence</h3>${inp('ticket_style.panel_title','Titre du panneau')}${inp('ticket_style.panel_description','Description du panneau',{a:5})}<div class="grid">${inp('ticket_style.panel_color','Couleur (#hex)')}${inp('ticket_style.select_placeholder','Texte du menu')}${inp('ticket_style.panel_image','Grande image (URL)')}${inp('ticket_style.panel_footer','Pied de page')}</div>
-${inp('ticket_style.ticket_title','Titre du message dans le ticket')}${inp('ticket_style.ticket_description','Message d\'accueil du ticket',{a:5})}<div class="grid">${inp('ticket_style.ticket_color','Couleur du ticket')}${inp('ticket_style.ticket_image','Image du ticket (URL)')}</div><p class="req">Variables : {user} {server} {number}</p></div>
+<div class="card"><h3>Apparence</h3>${inp('ticket_style.panel_title','Titre du panneau')}${inp('ticket_style.panel_description','Description du panneau',{a:5})}<div class="grid">${inp('ticket_style.panel_color','Couleur (#hex)')}${inp('ticket_style.select_placeholder','Texte du menu')}${img('ticket_style.panel_image','Grande image du panneau')}${inp('ticket_style.panel_footer','Pied de page')}</div>
+${inp('ticket_style.ticket_title','Titre du message dans le ticket')}${inp('ticket_style.ticket_description','Message d\'accueil du ticket',{a:5})}<div class="grid">${inp('ticket_style.ticket_color','Couleur du ticket')}${img('ticket_style.ticket_image','Image dans le ticket')}</div><p class="req">Variables : {user} {server} {number}</p></div>
 <div class="card"><h3>Publier le panneau</h3><label>Salon<select id="pch">${G.channels.map(x=>`<option value="${x.id}">${E(x.name)}</option>`).join('')}</select></label><button onclick="publish()">Enregistrer et envoyer le panneau</button></div>
 <button onclick="save('tickets')">Enregistrer</button>`}
-function tWelcome(){return `<div class="card"><h3>Bienvenue</h3>${chk('welcome.enabled','Activer le message de bienvenue')}<div class="grid">${pick('welcome.channel','Salon',G.channels)}${pick('welcome.autorole','Rôle automatique',G.roles)}</div>
-${inp('welcome.content','Texte hors embed (ex : {user})')}${inp('welcome.title','Titre')}${inp('welcome.description','Description',{a:5})}<div class="grid">${inp('welcome.color','Couleur (#hex)')}${inp('welcome.footer','Pied de page')}${inp('welcome.image','Grande image (URL)')}${inp('welcome.thumbnail','Petite image : avatar / serveur / aucune / URL')}</div>
-<p class="req">Variables : {user} {user.name} {server} {count} {created} {inviter} {inviter.name} {inviter.total}</p></div>
+const img=(p,l)=>{const v=get(p)||'',h=v.startsWith('http');return `<label>${l}${h?`<img class="pv" src="${E(v)}">`:''}<span class="up"><input type="file" accept="image/png,image/jpeg,image/gif,image/webp" onchange="up('${p}',this)">${h?`<button class="ghost" onclick="set('${p}','');render()">Retirer</button>`:''}</span></label>`};
+async function up(p,el){const f=el.files[0];if(!f)return;if(f.size>2097152){toast('❌ 2 Mo maximum',1);return}
+ try{const r=await fetch(`/api/g/${GID}/upload`,{method:'POST',headers:{'X-CSRF-Token':ME.csrf,'Content-Type':'application/octet-stream'},body:f});const j=await r.json();if(!r.ok)throw new Error(j.error);set(p,j.url);render();toast('✅ Image importée')}catch(e){toast('❌ '+e.message,1)}}
+const thumb=(p,l,av)=>{const v=get(p)||'';const o=[['avatar','Avatar du membre'],['serveur','Icône du serveur'],['aucune','Aucune']].filter(x=>av||x[0]!='avatar');return `<label>${l}<select onchange="set('${p}',this.value)">${o.map(x=>`<option value="${x[0]}" ${v==x[0]?'selected':''}>${x[1]}</option>`).join('')}${v.startsWith('http')?`<option value="${E(v)}" selected>Image importée</option>`:''}</select></label>${img(p,'…ou importer une image')}`};
+function tWelcome(){return `<div class="card"><h3>Message de bienvenue <small>— style Koya</small></h3>${chk('welcome.enabled','Activer')}${pick('welcome.channel','Salon de bienvenue',G.channels)}${inp('welcome.content','Texte au-dessus (ex : {user})')}${inp('welcome.title','Titre')}${inp('welcome.description','Description',{a:5})}<div class="grid">${inp('welcome.color','Couleur (#hex)')}${inp('welcome.footer','Pied de page')}</div>${img('welcome.image','Grande image de l\'embed')}${thumb('welcome.thumbnail','Petite image',true)}<p class="req">Variables : {user} {user.name} {server} {count} {created} {inviter} {inviter.name} {inviter.total}</p></div>
+<div class="card"><h3>Carte de bienvenue <small>— image générée avec l'avatar du membre</small></h3>${chk('welcome.card_enabled','Envoyer la carte')}${img('welcome.card_bg','Image de fond (sinon fond Eclipse)')}<div class="grid">${inp('welcome.card_title','Petit titre')}${inp('welcome.card_subtitle','Sous-titre')}</div></div>
 <div class="card"><h3>Message privé</h3>${chk('welcome.dm_enabled','Envoyer un MP au nouveau membre')}${inp('welcome.dm_title','Titre')}${inp('welcome.dm_description','Description',{a:3})}</div>
-<div class="card"><h3>Départ</h3>${chk('welcome.leave_enabled','Annoncer les départs')}${pick('welcome.leave_channel','Salon',G.channels)}${inp('welcome.leave_title','Titre')}${inp('welcome.leave_description','Description',{a:3})}${inp('welcome.leave_color','Couleur')}</div>
-<button onclick="save('welcome')">Enregistrer</button>`}
+<div class="card"><h3>Départ</h3>${chk('welcome.leave_enabled','Annoncer les départs')}${pick('welcome.leave_channel','Salon',G.channels)}${inp('welcome.leave_title','Titre')}${inp('welcome.leave_description','Description',{a:3})}${inp('welcome.leave_color','Couleur')}</div><button onclick="save('welcome')">Enregistrer</button>`}
+function tAuto(){return `<div class="card"><h3>Rôles automatiques</h3><p class="req">Donnés à chaque arrivée. Les rôles au-dessus du bot ou avec des permissions sensibles sont refusés.</p><label>Pour les membres</label>${chips('welcome.autoroles')}<label>Pour les bots</label>${chips('welcome.bot_roles')}</div><button onclick="save('welcome')">Enregistrer</button>`}
+const MOD={antispam:'Anti-spam',antilink:'Anti-liens',anticaps:'Anti-majuscules',antimention:'Anti-mentions de masse',antiraid:'Anti-raid'};
+function tProtect(){return `<div class="card"><h3>Protections automatiques</h3>${Object.entries(MOD).map(([k,n])=>`<label>${n}<select onchange="set('modules.${k}',this.value)">${[['off','⚫ Désactivé'],['faible','🟢 Faible'],['moyen','🟡 Moyen'],['fort','🔴 Fort']].map(o=>`<option value="${o[0]}" ${get('modules.'+k)==o[0]?'selected':''}>${o[1]}</option>`).join('')}</select></label>`).join('')}</div><button onclick="save('protect')">Enregistrer</button>`}
+function tInvites(){return `<div class="card"><h3>Anti-fake</h3>${chk('invites.config.enabled','Suivi des invitations')}${chk('invites.config.similar_check','Détecter les pseudos similaires à l\'inviteur')}<div class="grid">${inp('invites.config.min_age_days','Âge minimum du compte (jours)')}${inp('invites.config.similarity','Seuil de ressemblance (50-100 %)')}</div></div>
+<div class="card"><h3>Classement</h3>${inp('invites.style.title','Titre')}${inp('invites.style.description','Description',{a:3})}${inp('invites.style.line','Format d\'une ligne',{a:3})}<div class="grid">${inp('invites.style.color','Couleur')}${inp('invites.style.footer','Pied de page')}</div>${img('invites.style.image','Grande image')}${thumb('invites.style.thumbnail','Petite image',false)}<p class="req">Variables : {rank} {user} {total} {regular} {left} {fake} {bonus} {server} {page} {pages}</p></div><button onclick="save('invites')">Enregistrer</button>`}
+function tGeneral(){return `<div class="card"><h3>Général</h3><div class="grid">${pick('log_channel','Salon de logs',G.channels)}${pick('staff_role','Rôle staff',G.roles)}</div></div><button onclick="save('general')">Enregistrer</button>`}
 function tPerms(){return `<div class="card"><h3>Permissions des commandes</h3><p class="req">Sans rôle, la commande garde sa permission Discord par défaut. Avec des rôles, <b>seuls ces rôles</b> (et les administrateurs) peuvent l'utiliser.</p>
 <input placeholder="Rechercher une commande…" style="width:100%;margin-bottom:12px" onkeyup="const q=this.value.toLowerCase();document.querySelectorAll('tr[data-n]').forEach(r=>r.style.display=r.dataset.n.includes(q)?'':'none')">
 <table>${G.commands.map(c=>`<tr data-n="${E(c.name)}"><td style="width:42%"><code>/${E(c.name)}</code><br><span class="req">${E(c.desc)}${c.req?' · défaut : '+E(c.req):''}</span></td><td>${(G.conf.perms[c.name]||(G.conf.perms[c.name]=[]),chips('perms.'+c.name))}</td></tr>`).join('')}</table></div><button onclick="save('perms')">Enregistrer</button>`}
-async function save(s){const c=G.conf;const body=s=='tickets'?{ticket_category:c.ticket_category,staff_role:c.staff_role,style:c.ticket_style,reasons:c.ticket_reasons}:s=='welcome'?c.welcome:c.perms;
- try{await J(`/api/g/${GID}/${s}`,body);toast('✅ Enregistré')}catch(e){toast('❌ '+e.message,1)}}
+async function save(s){const c=G.conf;const B={tickets:{ticket_category:c.ticket_category,staff_role:c.staff_role,style:c.ticket_style,reasons:c.ticket_reasons},welcome:c.welcome,perms:c.perms,protect:c.modules,invites:c.invites,general:{log_channel:c.log_channel,staff_role:c.staff_role}};
+ try{await J(`/api/g/${GID}/${s}`,B[s]);toast('✅ Enregistré')}catch(e){toast('❌ '+e.message,1)}}
 async function publish(){await save('tickets');try{await J(`/api/g/${GID}/panel`,{channel:$('#pch').value});toast('✅ Panneau envoyé')}catch(e){toast('❌ '+e.message,1)}}
-function render(){const T={tickets:['🎫','Tickets',tTickets],welcome:['👋','Bienvenue',tWelcome],perms:['🔐','Permissions',tPerms]};
+function render(){const T={tickets:['🎫','Tickets',tTickets],welcome:['👋','Bienvenue',tWelcome],perms:['🔐','Permissions',tPerms],autoroles:['🏷️','Rôles auto',tAuto],protect:['🛡️','Protections',tProtect],invites:['📨','Invitations',tInvites],general:['⚙️','Général',tGeneral]};
  $('#app').innerHTML=`<div class="layout"><aside><div class="gh">${G.icon?`<img src="${G.icon}">`:''}<b>${E(G.name)}</b></div>${Object.entries(T).map(([k,[i,n]])=>`<a class="${k==TAB?'on':''}" onclick="TAB='${k}';render()">${i} ${n}</a>`).join('')}<a onclick="servers()">← Serveurs</a></aside><section>${T[TAB][2]()}</section></div>`}
 async function openGuild(id){GID=id;G=await J('/api/g/'+id);TAB='tickets';render()}
 function servers(){$('#app').innerHTML=`<div class="wrap"><h2>Tes serveurs</h2><div class="cards">${ME.guilds.map(g=>`<a class="gc" onclick="openGuild('${g.id}')">${g.icon?`<img src="${g.icon}">`:`<i>${E(g.name[0])}</i>`}<b>${E(g.name)}</b><span>Configurer →</span></a>`).join('')}<a class="gc" href="${ME.invite}" target="_blank"><i>+</i><b>Ajouter le bot</b><span>Inviter sur un serveur</span></a></div></div>`}
