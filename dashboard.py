@@ -267,7 +267,8 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
                   "ticket_reasons": [dict(r, roles=[str(i) for i in r.get("roles", [])]) for r in c["ticket_reasons"]],
                   "welcome": w,
                   "perms": {k: [str(i) for i in v.get("roles", [])] for k, v in c["perms"].items()},
-                  "log_channel": st(c["log_channel"]), "modules": {k: v["level"] for k, v in c["modules"].items()},
+                  "log_channel": st(c["log_channel"]),
+                  "staff_roles": [str(i) for i in dict.fromkeys(c.get("staff_roles", []) + ([c["staff_role"]] if c["staff_role"] else []))], "modules": {k: v["level"] for k, v in c["modules"].items()},
                   "invites": {"config": c["invites"]["config"], "style": c["invites"]["style"]}})
 
     @app.post("/api/g/<gid>/panel")
@@ -294,7 +295,7 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
         roles = {r.id for r in g.roles}
         if section == "tickets":
             c["ticket_category"] = one(d.get("ticket_category"), chans)
-            c["staff_role"] = one(d.get("staff_role"), roles)
+            c["staff_roles"], c["staff_role"] = ids(d.get("staff_roles"), roles), None
             st = d.get("style") or {}
             for k, n in STYLE_KEYS.items():
                 if k in st:
@@ -351,7 +352,8 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
             sc["image"] = uploaded(sl.get("image"))
             sc["thumbnail"] = sl.get("thumbnail") if sl.get("thumbnail") in ("serveur", "aucune") or upload_path(sl.get("thumbnail")) else "serveur"
         elif section == "general":
-            c["log_channel"], c["staff_role"] = one(d.get("log_channel"), chans), one(d.get("staff_role"), roles)
+            c["log_channel"] = one(d.get("log_channel"), chans)
+            c["staff_roles"], c["staff_role"] = ids(d.get("staff_roles"), roles), None
         else:
             fail("Section inconnue", 404)
         save()
@@ -400,7 +402,7 @@ function chips(p){const a=get(p)||[];return `<div class="chips">${a.map(id=>{con
 function add(p,v){if(!v)return;set(p,[...(get(p)||[]),v]);render()}
 function rm(p,v){set(p,get(p).filter(x=>x!=v));render()}
 function tTickets(){const c=G.conf;return `
-<div class="card"><h3>Général</h3><div class="grid">${pick('ticket_category','Catégorie des tickets',G.categories)}${pick('staff_role','Rôle staff global (voit tous les tickets)',G.roles)}</div></div>
+<div class="card"><h3>Général</h3><div class="grid">${pick('ticket_category','Catégorie des tickets',G.categories)}<div><label>Rôles staff (voient tous les tickets)</label>${chips('staff_roles')}</div></div></div>
 <div class="card"><h3>Raisons <small>— affichées dans le menu déroulant du panneau</small></h3>
 ${c.ticket_reasons.map((r,i)=>`<div class="reason"><div class="grid3">${inp('ticket_reasons.'+i+'.emoji','Émoji')}${inp('ticket_reasons.'+i+'.label','Nom de la raison')}${inp('ticket_reasons.'+i+'.description','Description')}</div>
 <label>Rôles qui peuvent voir et gérer les tickets de cette raison</label>${chips('ticket_reasons.'+i+'.roles')}<button class="ghost" onclick="G.conf.ticket_reasons.splice(${i},1);render()">Supprimer</button></div>`).join('')||'<p class="req">Aucune raison : le panneau affichera « Support ».</p>'}
@@ -422,11 +424,11 @@ const MOD={antispam:'Anti-spam',antilink:'Anti-liens',anticaps:'Anti-majuscules'
 function tProtect(){return `<div class="card"><h3>Protections automatiques</h3>${Object.entries(MOD).map(([k,n])=>`<label>${n}<select onchange="set('modules.${k}',this.value)">${[['off','⚫ Désactivé'],['faible','🟢 Faible'],['moyen','🟡 Moyen'],['fort','🔴 Fort']].map(o=>`<option value="${o[0]}" ${get('modules.'+k)==o[0]?'selected':''}>${o[1]}</option>`).join('')}</select></label>`).join('')}</div><button onclick="save('protect')">Enregistrer</button>`}
 function tInvites(){return `<div class="card"><h3>Anti-fake</h3>${chk('invites.config.enabled','Suivi des invitations')}${chk('invites.config.similar_check','Détecter les pseudos similaires à l\'inviteur')}<div class="grid">${inp('invites.config.min_age_days','Âge minimum du compte (jours)')}${inp('invites.config.similarity','Seuil de ressemblance (50-100 %)')}</div></div>
 <div class="card"><h3>Classement</h3>${inp('invites.style.title','Titre')}${inp('invites.style.description','Description',{a:3})}${inp('invites.style.line','Format d\'une ligne',{a:3})}<div class="grid">${inp('invites.style.color','Couleur')}${inp('invites.style.footer','Pied de page')}</div>${img('invites.style.image','Grande image')}${thumb('invites.style.thumbnail','Petite image',false)}<p class="req">Variables : {rank} {user} {total} {regular} {left} {fake} {bonus} {server} {page} {pages}</p></div><button onclick="save('invites')">Enregistrer</button>`}
-function tGeneral(){return `<div class="card"><h3>Général</h3><div class="grid">${pick('log_channel','Salon de logs',G.channels)}${pick('staff_role','Rôle staff',G.roles)}</div></div><button onclick="save('general')">Enregistrer</button>`}
+function tGeneral(){return `<div class="card"><h3>Général</h3><div class="grid">${pick('log_channel','Salon de logs',G.channels)}<div><label>Rôles staff</label>${chips('staff_roles')}</div></div></div><button onclick="save('general')">Enregistrer</button>`}
 function tPerms(){return `<div class="card"><h3>Permissions des commandes</h3><p class="req">Sans rôle, la commande garde sa permission Discord par défaut. Avec des rôles, <b>seuls ces rôles</b> (et les administrateurs) peuvent l'utiliser.</p>
 <input placeholder="Rechercher une commande…" style="width:100%;margin-bottom:12px" onkeyup="const q=this.value.toLowerCase();document.querySelectorAll('tr[data-n]').forEach(r=>r.style.display=r.dataset.n.includes(q)?'':'none')">
 <table>${G.commands.map(c=>`<tr data-n="${E(c.name)}"><td style="width:42%"><code>/${E(c.name)}</code><br><span class="req">${E(c.desc)}${c.req?' · défaut : '+E(c.req):''}</span></td><td>${(G.conf.perms[c.name]||(G.conf.perms[c.name]=[]),chips('perms.'+c.name))}</td></tr>`).join('')}</table></div><button onclick="save('perms')">Enregistrer</button>`}
-async function save(s){const c=G.conf;const B={tickets:{ticket_category:c.ticket_category,staff_role:c.staff_role,style:c.ticket_style,reasons:c.ticket_reasons},welcome:c.welcome,perms:c.perms,protect:c.modules,invites:c.invites,general:{log_channel:c.log_channel,staff_role:c.staff_role}};
+async function save(s){const c=G.conf;const B={tickets:{ticket_category:c.ticket_category,staff_roles:c.staff_roles,style:c.ticket_style,reasons:c.ticket_reasons},welcome:c.welcome,perms:c.perms,protect:c.modules,invites:c.invites,general:{log_channel:c.log_channel,staff_roles:c.staff_roles}};
  try{await J(`/api/g/${GID}/${s}`,B[s]);toast('✅ Enregistré')}catch(e){toast('❌ '+e.message,1)}}
 async function publish(){await save('tickets');try{await J(`/api/g/${GID}/panel`,{channel:$('#pch').value});toast('✅ Panneau envoyé')}catch(e){toast('❌ '+e.message,1)}}
 function render(){const T={tickets:['🎫','Tickets',tTickets],welcome:['👋','Bienvenue',tWelcome],perms:['🔐','Permissions',tPerms],autoroles:['🏷️','Rôles auto',tAuto],protect:['🛡️','Protections',tProtect],invites:['📨','Invitations',tInvites],general:['⚙️','Général',tGeneral]};
