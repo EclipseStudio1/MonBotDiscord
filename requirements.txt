@@ -1,3 +1,5 @@
 discord.py
 python-dotenv
 Flask
+requests
+waitress
