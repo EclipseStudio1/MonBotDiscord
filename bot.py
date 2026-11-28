@@ -10,7 +10,7 @@ import time
 from collections import defaultdict
 from datetime import timedelta
 from difflib import SequenceMatcher
-from threading import Thread
+from threading import Lock, Thread
 from typing import Optional
 
 import discord
@@ -18,6 +18,8 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 from flask import Flask
+
+from dashboard import init_dashboard
 
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
@@ -30,14 +32,10 @@ BOT_START = time.time()
 web = Flask(__name__)
 
 
-@web.route("/")
-def home():
-    return "Bot en ligne"
-
-
 def run_web():
     port = int(os.environ.get("PORT", 10000))
-    web.run(host="0.0.0.0", port=port)
+    from waitress import serve
+    serve(web, host="0.0.0.0", port=port, threads=4)
 
 
 # ============================================================
@@ -51,9 +49,18 @@ except (FileNotFoundError, json.JSONDecodeError):
     DB = {}
 
 
+_SAVE_LOCK = Lock()
+
+
 def save():
-    with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(DB, f, indent=2, ensure_ascii=False)
+    with _SAVE_LOCK:
+        for _ in range(5):
+            try:
+                with open(DB_FILE, "w", encoding="utf-8") as f:
+                    json.dump(DB, f, indent=2, ensure_ascii=False)
+                return
+            except RuntimeError:   # dict modifié par un autre thread pendant l'écriture
+                time.sleep(0.05)
 
 
 # ---------- Styles par défaut ----------
@@ -84,7 +91,10 @@ DEFAULT_STYLE = {
     ),
     "ticket_color": "#57F287",
     "ticket_image": "",
+    "select_placeholder": "Choisis la raison de ton ticket…",
 }
+
+DEFAULT_REASON = {"id": "support", "label": "Support", "emoji": "🎫", "description": "", "roles": []}
 
 # Variables bienvenue : {user} {user.name} {server} {count} {created}
 #                       {inviter} {inviter.name} {inviter.total}
@@ -135,6 +145,8 @@ def default_conf():
         "staff_role": None,
         "ticket_counter": 0,
         "ticket_style": dict(DEFAULT_STYLE),
+        "ticket_reasons": [],   # [{id, label, emoji, description, roles}]
+        "perms": {},            # "commande": {"roles": [ids]}
         "welcome": dict(DEFAULT_WELCOME),
         "invites": {
             "users": {},      # inviter_id -> {regular, left, fake, bonus}
@@ -291,8 +303,20 @@ def is_staff(member: discord.Member, conf: dict) -> bool:
     return bool(conf["staff_role"]) and any(r.id == conf["staff_role"] for r in member.roles)
 
 
+def ticket_staff(member: discord.Member, conf: dict, channel) -> bool:
+    if is_staff(member, conf):
+        return True
+    parts = (channel.topic or "").split(":")
+    rid = parts[2] if len(parts) > 2 else None
+    r = next((x for x in conf["ticket_reasons"] if x["id"] == rid), None)
+    return bool(r) and any(role.id in r.get("roles", []) for role in member.roles)
+
+
 async def deny_admin(interaction: discord.Interaction) -> bool:
     """True si l'utilisateur n'a pas 'Gérer le serveur' (et envoie le refus)."""
+    name = interaction.command.qualified_name if interaction.command else ""
+    if get_conf(interaction.guild_id)["perms"].get(name, {}).get("roles"):
+        return False   # rôles définis sur le dashboard : déjà vérifié par l'arbre de commandes
     if interaction.user.guild_permissions.manage_guild:
         return False
     await interaction.response.send_message("⛔ Permission requise : **Gérer le serveur**.", ephemeral=True)
@@ -628,7 +652,7 @@ def build_panel_embed(style: dict, guild: discord.Guild) -> discord.Embed:
     return embed
 
 
-def build_ticket_embed(style: dict, guild: discord.Guild, user: discord.abc.User, number: int) -> discord.Embed:
+def build_ticket_embed(style: dict, guild: discord.Guild, user: discord.abc.User, number: int, reason: str = "") -> discord.Embed:
     kw = dict(user=user.mention, server=guild.name, number=f"{number:04d}")
     embed = discord.Embed(
         title=fmt(style["ticket_title"], **kw)[:256],
@@ -639,6 +663,8 @@ def build_ticket_embed(style: dict, guild: discord.Guild, user: discord.abc.User
     if valid_url(style["ticket_image"]):
         embed.set_image(url=style["ticket_image"])
     embed.set_thumbnail(url=user.display_avatar.url)
+    if reason:
+        embed.add_field(name="📂 Raison", value=reason, inline=False)
     embed.set_footer(text=f"{guild.name} • Ticket #{number:04d}")
     return embed
 
@@ -711,28 +737,32 @@ class StyleView(discord.ui.View):
 
 
 async def post_panel(channel: discord.abc.Messageable, guild: discord.Guild):
-    style = get_conf(guild.id)["ticket_style"]
+    conf = get_conf(guild.id)
+    style = conf["ticket_style"]
+    reasons = conf["ticket_reasons"] or None
     embed = build_panel_embed(style, guild)
     try:
-        await channel.send(embed=embed, view=TicketPanelView(style))
-    except discord.HTTPException:
-        fallback = dict(style, button_emoji="")
-        await channel.send(embed=embed, view=TicketPanelView(fallback))
+        await channel.send(embed=embed, view=TicketPanelView(style, reasons))
+    except discord.HTTPException:   # émoji invalide : on retente sans émojis
+        plain = [dict(r, emoji="") for r in (reasons or [])] or None
+        await channel.send(embed=embed, view=TicketPanelView(style, plain))
 
 
 # ============================================================
 #  TICKETS : OUVERTURE / FERMETURE
 # ============================================================
-async def open_ticket(interaction: discord.Interaction):
+async def open_ticket(interaction: discord.Interaction, reason_id: str = "support"):
     guild = interaction.guild
     conf = get_conf(guild.id)
 
     for ch in guild.text_channels:
-        if ch.topic == f"ticket:{interaction.user.id}":
+        if (ch.topic or "").startswith(f"ticket:{interaction.user.id}"):
             return await interaction.response.send_message(f"Tu as déjà un ticket ouvert : {ch.mention}", ephemeral=True)
 
     await interaction.response.defer(ephemeral=True)
 
+    reasons = conf["ticket_reasons"]
+    reason = next((r for r in reasons if r["id"] == reason_id), None) or (reasons[0] if reasons else dict(DEFAULT_REASON))
     conf["ticket_counter"] += 1
     number = conf["ticket_counter"]
     save()
@@ -746,6 +776,9 @@ async def open_ticket(interaction: discord.Interaction):
     staff = guild.get_role(conf["staff_role"]) if conf["staff_role"] else None
     if staff:
         overwrites[staff] = perms
+    rroles = [r for r in (guild.get_role(i) for i in reason.get("roles", [])) if r]
+    for r in rroles:
+        overwrites[r] = perms
 
     category = guild.get_channel(conf["ticket_category"]) if conf["ticket_category"] else None
     if not isinstance(category, discord.CategoryChannel):
@@ -754,12 +787,12 @@ async def open_ticket(interaction: discord.Interaction):
     channel = await guild.create_text_channel(
         name=f"ticket-{number:04d}",
         category=category,
-        topic=f"ticket:{interaction.user.id}",
+        topic=f"ticket:{interaction.user.id}:{reason['id']}",
         overwrites=overwrites,
     )
 
-    embed = build_ticket_embed(conf["ticket_style"], guild, interaction.user, number)
-    mention = f"{interaction.user.mention} {staff.mention if staff else ''}"
+    embed = build_ticket_embed(conf["ticket_style"], guild, interaction.user, number, reason["label"])
+    mention = interaction.user.mention + " " + " ".join(r.mention for r in (rroles or ([staff] if staff else [])))
     await channel.send(content=mention, embed=embed, view=TicketControlView())
     await send_log(guild, conf, "🎫 Ticket ouvert", f"{interaction.user.mention} a ouvert {channel.mention} (#{number:04d})", 0x57F287)
     await interaction.followup.send(f"✅ Ticket créé : {channel.mention}", ephemeral=True)
@@ -786,7 +819,7 @@ async def close_ticket(interaction: discord.Interaction):
     owner_id = int(topic.split(":")[1])
     allowed = (
         interaction.user.id == owner_id
-        or is_staff(interaction.user, conf)
+        or ticket_staff(interaction.user, conf, interaction.channel)
         or interaction.user.guild_permissions.manage_channels
     )
     if not allowed:
@@ -809,18 +842,23 @@ async def close_ticket(interaction: discord.Interaction):
         pass
 
 
-class TicketPanelView(discord.ui.View):
-    """Panneau public (bouton d'ouverture). Le texte/émoji du bouton vient du style."""
-
-    def __init__(self, style: Optional[dict] = None):
-        super().__init__(timeout=None)
+class ReasonSelect(discord.ui.Select):
+    def __init__(self, style: Optional[dict] = None, reasons: Optional[list] = None):
         style = style or DEFAULT_STYLE
-        self.open_btn.label = style["button_label"] or "Ouvrir un ticket"
-        self.open_btn.emoji = style["button_emoji"] or None
+        opts = [discord.SelectOption(label=r["label"][:100], value=r["id"], description=(r.get("description") or "")[:100] or None,
+                                     emoji=r.get("emoji") or None) for r in (reasons or [DEFAULT_REASON])[:25]]
+        super().__init__(placeholder=style.get("select_placeholder") or "Choisis une raison…", options=opts, custom_id="ticket_reason")
 
-    @discord.ui.button(label="Ouvrir un ticket", emoji="🎫", style=discord.ButtonStyle.primary, custom_id="ticket_open")
-    async def open_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await open_ticket(interaction)
+    async def callback(self, interaction: discord.Interaction):
+        await open_ticket(interaction, self.values[0])
+
+
+class TicketPanelView(discord.ui.View):
+    """Panneau public : menu déroulant des raisons (configuré sur le dashboard)."""
+
+    def __init__(self, style: Optional[dict] = None, reasons: Optional[list] = None):
+        super().__init__(timeout=None)
+        self.add_item(ReasonSelect(style, reasons))
 
 
 class TicketControlView(discord.ui.View):
@@ -832,7 +870,7 @@ class TicketControlView(discord.ui.View):
     @discord.ui.button(label="Prendre en charge", emoji="🙋", style=discord.ButtonStyle.success, custom_id="ticket_claim")
     async def claim_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         conf = get_conf(interaction.guild_id)
-        if not is_staff(interaction.user, conf):
+        if not ticket_staff(interaction.user, conf, interaction.channel):
             return await interaction.response.send_message("⛔ Réservé au staff.", ephemeral=True)
         button.disabled = True
         button.label = f"Pris par {interaction.user.display_name}"[:80]
@@ -1370,18 +1408,51 @@ class WelcomeView(discord.ui.View):
 # ============================================================
 #  BOT
 # ============================================================
+DEFAULT_PERM = {}   # nom de commande -> Permissions Discord requises par défaut
+
+
+def cmd_allowed(interaction: discord.Interaction) -> bool:
+    m = interaction.user
+    if not isinstance(m, discord.Member) or interaction.guild is None:
+        return True
+    if m.guild_permissions.administrator or m.id == interaction.guild.owner_id:
+        return True
+    name = interaction.command.qualified_name if interaction.command else ""
+    roles = get_conf(interaction.guild_id)["perms"].get(name, {}).get("roles")
+    if roles:
+        return any(r.id in roles for r in m.roles)
+    need = DEFAULT_PERM.get(name)
+    return need is None or m.guild_permissions.is_superset(need)
+
+
+class Tree(app_commands.CommandTree):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if cmd_allowed(interaction):
+            return True
+        await interaction.response.send_message("⛔ Tu n'as pas la permission d'utiliser cette commande.", ephemeral=True)
+        return False
+
+
 class Bot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.members = True           # à activer dans le portail développeur
         intents.message_content = True   # à activer dans le portail développeur
-        super().__init__(command_prefix="!", intents=intents, help_command=None)
+        super().__init__(command_prefix="!", intents=intents, help_command=None, tree_cls=Tree)
 
     async def setup_hook(self):
         self.add_view(TicketPanelView())
         self.add_view(TicketControlView())
         for group in (ticket_group, invites_group, welcome_group, role_group):
             self.tree.add_command(group)
+        # Les permissions sont désormais gérées par cmd_allowed (modifiables sur le dashboard)
+        for cmd in self.tree.walk_commands():
+            perm = cmd.default_permissions or (cmd.parent.default_permissions if cmd.parent else None)
+            if perm:
+                DEFAULT_PERM[cmd.qualified_name] = perm
+            getattr(cmd, "checks", []).clear()
+        for cmd in self.tree.walk_commands():
+            cmd.default_permissions = None
         if GUILD_ID:
             guild = discord.Object(id=int(GUILD_ID))
             self.tree.copy_global_to(guild=guild)
@@ -1420,7 +1491,9 @@ async def on_invite_delete(invite: discord.Invite):
 
 @bot.tree.error
 async def on_app_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    if isinstance(error, app_commands.MissingPermissions):
+    if isinstance(error, app_commands.CheckFailure):
+        if interaction.response.is_done():
+            return
         msg = "⛔ Tu n'as pas la permission d'utiliser cette commande."
     else:
         print(error)
@@ -2087,7 +2160,7 @@ async def ticket_add(interaction: discord.Interaction, membre: discord.Member):
     conf = get_conf(interaction.guild_id)
     if not (interaction.channel.topic or "").startswith("ticket:"):
         return await interaction.response.send_message("Ce salon n'est pas un ticket.", ephemeral=True)
-    if not is_staff(interaction.user, conf):
+    if not ticket_staff(interaction.user, conf, interaction.channel):
         return await interaction.response.send_message("⛔ Réservé au staff.", ephemeral=True)
     await interaction.channel.set_permissions(membre, view_channel=True, send_messages=True, read_message_history=True)
     await interaction.response.send_message(embed=discord.Embed(
@@ -2422,6 +2495,9 @@ async def on_member_remove(member: discord.Member):
 # ============================================================
 #  DÉMARRAGE
 # ============================================================
+init_dashboard(web, bot, get_conf, save, post_panel, DEFAULT_PERM, send_log)
+
+
 if __name__ == "__main__":
     if not DISCORD_TOKEN:
         raise SystemExit("❌ Token manquant : définis DISCORD_TOKEN (variable d'environnement ou .env)")
