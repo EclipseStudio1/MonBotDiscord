@@ -309,7 +309,8 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
     def api_me():
         u = session.get("u")
         if not u:
-            return jsonify(user=None, configured=bool(CLIENT_ID and CLIENT_SECRET and REDIRECT_URI))
+            return jsonify(user=None, configured=bool(CLIENT_ID and CLIENT_SECRET and REDIRECT_URI),
+                           invite=f"https://discord.com/oauth2/authorize?client_id={CLIENT_ID}&scope=bot+applications.commands&permissions={PERMS}")
         guilds = [{"id": str(g.id), "name": g.name, "icon": g.icon.url if g.icon else None}
                   for g in bot.guilds if can_manage(g, int(u["id"]))]
         invite = f"https://discord.com/oauth2/authorize?client_id={CLIENT_ID}&scope=bot+applications.commands&permissions={PERMS}"
@@ -436,55 +437,59 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
 
 PAGE = r'''<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#06050b">
 <title>Eclipse — Dashboard</title><style>
-:root{--bg:#06050b;--card:#0f0d19;--card2:#17142b;--line:#2a2444;--tx:#eceaf5;--mut:#9690b0;--a:#ff7a3c;--b:#ff3d81;--c:#8b5cf6;--g:linear-gradient(120deg,var(--a),var(--b) 55%,var(--c))}
+:root{--bg:#0a0a10;--s1:#11111b;--s2:#181826;--line:#242438;--tx:#e9e9f2;--mut:#9b9bb2;--a:#ff8a3d;--b:#ff4d8d;--c:#8b5cf6;--g:linear-gradient(120deg,var(--a),var(--b))}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html{scroll-behavior:smooth}
-body{margin:0;background:radial-gradient(900px 500px at 85% -10%,#3b1452aa,transparent 60%),radial-gradient(700px 420px at -10% 8%,#5b1e1066,transparent 60%),var(--bg);background-attachment:fixed;color:var(--tx);font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;min-height:100vh}
-a{color:inherit;text-decoration:none;cursor:pointer}
-.top{position:sticky;top:0;z-index:20;display:flex;justify-content:space-between;align-items:center;padding:12px 24px;border-bottom:1px solid var(--line);background:rgba(6,5,11,.72);backdrop-filter:blur(14px)}
-.logo{font-weight:800;letter-spacing:.22em;display:flex;align-items:center;gap:10px}.orb{width:22px;height:22px;border-radius:50%;background:#000;box-shadow:0 0 0 2px #ff9a3c88,0 0 14px 3px #ff3d8199}
-#user{display:flex;gap:12px;align-items:center;color:var(--mut)}#user img{width:30px;height:30px;border-radius:50%}#user a{color:var(--b)}
-.hero{text-align:center;padding:64px 20px 40px}.eclipse{width:min(52vw,280px);aspect-ratio:1;margin:0 auto 34px;border-radius:50%;background:#000;box-shadow:0 0 0 3px #ffb36a55,0 0 50px 10px #ff7a1877,0 0 140px 40px #ff3d8155,0 0 260px 80px #8b5cf633;animation:pulse 6s ease-in-out infinite}
-@keyframes pulse{50%{box-shadow:0 0 0 3px #ffb36a77,0 0 70px 14px #ff7a1899,0 0 170px 50px #ff3d8166,0 0 300px 90px #8b5cf644}}
-h1{font-size:clamp(34px,7vw,64px);margin:0 0 10px;letter-spacing:.06em;background:var(--g);-webkit-background-clip:text;background-clip:text;color:transparent}h2{margin:0 0 18px}.hero p{color:var(--mut);max-width:520px;margin:0 auto 28px}
-.feats{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;max-width:860px;margin:40px auto 0}.feats div{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
-button,.btn{border:0;border-radius:11px;padding:10px 20px;font:600 14px system-ui,sans-serif;color:#fff;background:var(--g);cursor:pointer;display:inline-block;transition:.15s;box-shadow:0 6px 22px #ff3d8133}
-button:hover,.btn:hover{filter:brightness(1.1);transform:translateY(-1px)}button:active{transform:none}.ghost{background:transparent;border:1px solid var(--line);color:var(--mut);box-shadow:none}.ghost:hover{color:var(--tx);border-color:var(--b)}.sm{padding:4px 12px;font-size:13px}
-.wrap{max-width:1000px;margin:0 auto;padding:30px 20px}.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:16px}
-.gc{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px 16px;display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center;transition:.2s}
-.gc:hover{border-color:var(--b);transform:translateY(-4px);box-shadow:0 14px 44px #ff3d8122}.gc img,.gc i{width:68px;height:68px;border-radius:50%;background:var(--card2);display:grid;place-items:center;font:700 26px sans-serif;font-style:normal}.gc span{color:var(--mut);font-size:13px}
-.layout{display:grid;grid-template-columns:230px 1fr;gap:26px;max-width:1150px;margin:0 auto;padding:24px 20px 110px}
-aside{display:flex;flex-direction:column;gap:4px;position:sticky;top:78px;align-self:start}
-aside a{display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:12px;color:var(--mut);transition:.15s}aside a i{font-style:normal;width:22px;text-align:center}
-aside a:hover{background:var(--card);color:var(--tx)}aside a.on{background:var(--card2);color:#fff;box-shadow:inset 3px 0 var(--b)}aside .back{margin-top:10px;border:1px dashed var(--line)}
-.gh{display:flex;gap:10px;align-items:center;padding:4px 14px 14px;font-weight:700}.gh img,.gh i{width:36px;height:36px;border-radius:50%;background:var(--card2);display:grid;place-items:center;font-style:normal}
-section{min-width:0}.card{position:relative;overflow:hidden;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px;margin-bottom:18px}
-.card::before{content:'';position:absolute;inset:0 0 auto 0;height:2px;background:var(--g);opacity:.75}.card h3{margin:0 0 14px;font-size:17px}small{color:var(--mut);font-weight:400}
-label{display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--mut);margin-bottom:12px}
-input,textarea,select{background:#0a0912;border:1px solid var(--line);color:var(--tx);border-radius:10px;padding:10px 12px;font:inherit;max-width:100%}
-input:focus,textarea:focus,select:focus{outline:0;border-color:var(--b);box-shadow:0 0 0 3px #ff3d8120}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}.grid3{display:grid;grid-template-columns:80px 1fr 2fr;gap:0 12px}
-.reason{border:1px dashed var(--line);border-radius:14px;padding:14px;margin-bottom:12px;background:#0b0914}
+body{margin:0;background:radial-gradient(1000px 520px at 50% -180px,#2a1438,transparent 70%),var(--bg);color:var(--tx);font:14.5px/1.6 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100vh;display:flex;flex-direction:column}
+a{color:inherit;text-decoration:none;cursor:pointer}main{flex:1}
+.top{position:sticky;top:0;z-index:20;display:flex;justify-content:space-between;align-items:center;padding:0 28px;height:62px;border-bottom:1px solid var(--line);background:rgba(10,10,16,.8);backdrop-filter:blur(16px)}
+.logo{font-weight:800;letter-spacing:.2em;font-size:15px;display:flex;align-items:center;gap:11px}.orb{width:22px;height:22px;border-radius:50%;background:#000;box-shadow:0 0 0 2px #ff8a3d99,0 0 14px 2px #ff4d8d88}
+#user{display:flex;gap:12px;align-items:center;color:var(--mut);font-size:13.5px}#user img{width:30px;height:30px;border-radius:50%;border:1px solid var(--line)}#user a{padding:6px 12px;border:1px solid var(--line);border-radius:9px}#user a:hover{color:var(--tx);border-color:var(--b)}
+.hero{text-align:center;padding:76px 20px 20px}.eclipse{width:min(46vw,240px);aspect-ratio:1;margin:0 auto 34px;border-radius:50%;background:#000;box-shadow:0 0 0 3px #ffb36a44,0 0 44px 8px #ff7a1866,0 0 120px 34px #ff3d8144,0 0 240px 70px #8b5cf62e;animation:pulse 7s ease-in-out infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 3px #ffb36a66,0 0 60px 12px #ff7a1888,0 0 150px 44px #ff3d8155,0 0 280px 80px #8b5cf63a}}
+h1{font-size:clamp(36px,7vw,66px);margin:0 0 14px;letter-spacing:.07em;font-weight:800;background:var(--g);-webkit-background-clip:text;background-clip:text;color:transparent}h2{margin:0;font-size:22px}
+.hero p{color:var(--mut);max-width:560px;margin:0 auto 30px;font-size:16px}.cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+.feats{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:16px;max-width:1000px;margin:56px auto 0;text-align:left;padding:0 20px 40px}
+.feats div{background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:20px;transition:.2s}.feats div:hover{border-color:#ff4d8d66;transform:translateY(-3px)}.feats b{display:block;margin:6px 0 4px;font-size:15px}.feats span{color:var(--mut);font-size:13.5px}.feats i{font-style:normal;font-size:24px}
+button,.btn{border:0;border-radius:10px;padding:10px 20px;font:600 14px Inter,system-ui,sans-serif;color:#fff;background:var(--g);cursor:pointer;display:inline-block;transition:.15s;box-shadow:0 6px 20px #ff4d8d30}
+button:hover,.btn:hover{filter:brightness(1.08);transform:translateY(-1px)}button:active{transform:none}.ghost{background:var(--s2);border:1px solid var(--line);color:var(--tx);box-shadow:none}.ghost:hover{border-color:var(--b)}.sm{padding:5px 12px;font-size:13px}
+.wrap{max-width:1000px;margin:0 auto;padding:36px 20px}.wrap h2{margin-bottom:4px}.sub{color:var(--mut);margin:0 0 24px}.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:16px}
+.gc{background:var(--s1);border:1px solid var(--line);border-radius:18px;padding:24px 16px;display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center;transition:.2s}
+.gc:hover{border-color:#ff4d8d77;transform:translateY(-4px);box-shadow:0 16px 44px #ff4d8d1c}.gc img,.gc i{width:68px;height:68px;border-radius:50%;background:var(--s2);display:grid;place-items:center;font:700 26px sans-serif;font-style:normal}.gc span{color:var(--mut);font-size:13px}
+.layout{display:grid;grid-template-columns:240px 1fr;gap:34px;max-width:1180px;margin:0 auto;padding:30px 24px 120px;width:100%}
+aside{display:flex;flex-direction:column;gap:2px;position:sticky;top:90px;align-self:start}
+aside a{display:flex;align-items:center;gap:11px;padding:9px 12px;border-radius:10px;color:var(--mut);transition:.15s;font-weight:500}aside a i{font-style:normal;width:22px;text-align:center}
+aside a:hover{background:var(--s1);color:var(--tx)}aside a.on{background:var(--s2);color:#fff;box-shadow:inset 3px 0 var(--b)}aside .back{margin-top:14px;border:1px solid var(--line)}
+.gl{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:#6c6c88;margin:16px 12px 6px;font-weight:700}
+.gh{display:flex;gap:11px;align-items:center;padding:4px 12px 12px;font-weight:700;border-bottom:1px solid var(--line);margin-bottom:4px}.gh img,.gh i{width:38px;height:38px;border-radius:50%;background:var(--s2);display:grid;place-items:center;font-style:normal}
+section{min-width:0}.ph{margin-bottom:22px}.ph h2{font-size:26px;font-weight:750}.ph p{margin:4px 0 0;color:var(--mut)}
+.card{background:var(--s1);border:1px solid var(--line);border-radius:16px;padding:24px;margin-bottom:18px}.card h3{margin:0 0 16px;font-size:16px;font-weight:650;padding-bottom:12px;border-bottom:1px solid var(--line)}small{color:var(--mut);font-weight:400}
+label{display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--mut);margin-bottom:14px;font-weight:500}
+input,textarea,select{background:#0b0b13;border:1px solid var(--line);color:var(--tx);border-radius:10px;padding:10px 12px;font:inherit;max-width:100%;transition:.15s}
+input:focus,textarea:focus,select:focus{outline:0;border-color:var(--b);box-shadow:0 0 0 3px #ff4d8d1f}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:0 18px}.grid3{display:grid;grid-template-columns:80px 1fr 2fr;gap:0 12px}
+.reason{border:1px solid var(--line);border-left:3px solid var(--b);border-radius:12px;padding:16px;margin-bottom:12px;background:#0d0d16}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 10px;align-items:center}.cc{display:contents}
-.chip{border:1px solid var(--c);color:var(--c);background:#ffffff08;border-radius:99px;padding:2px 6px 2px 12px;font-size:13px}.chip b{cursor:pointer;margin-left:6px;padding:0 5px;border-radius:50%}.chip b:hover{background:#ffffff22}
-.rl{max-height:250px;overflow:auto;border:1px solid var(--line);border-radius:12px;padding:8px;background:#0a0912;display:grid;gap:2px;margin-bottom:10px}.rl>input{margin-bottom:6px}
-.ck{flex-direction:row;align-items:center;gap:10px;padding:7px 8px;border-radius:8px;margin:0;color:var(--tx);cursor:pointer}.ck:hover{background:var(--card2)}.ck input{accent-color:var(--b);width:17px;height:17px;padding:0}
+.chip{border:1px solid var(--c);color:var(--c);background:#8b5cf610;border-radius:99px;padding:2px 6px 2px 12px;font-size:13px}.chip b{cursor:pointer;margin-left:6px;padding:0 5px;border-radius:50%}.chip b:hover{background:#ffffff22}
+.rl{max-height:250px;overflow:auto;border:1px solid var(--line);border-radius:12px;padding:8px;background:#0b0b13;display:grid;gap:2px;margin-bottom:10px}.rl>input{margin-bottom:6px}
+.ck{flex-direction:row;align-items:center;gap:10px;padding:7px 8px;border-radius:8px;margin:0;color:var(--tx);cursor:pointer}.ck:hover{background:var(--s2)}.ck input{accent-color:var(--b);width:17px;height:17px;padding:0}
 .sw{flex-direction:row;align-items:center;gap:12px;color:var(--tx);cursor:pointer}
-.sw input{appearance:none;-webkit-appearance:none;width:44px;height:25px;padding:0;border:0;border-radius:99px;background:#2a2444;position:relative;cursor:pointer;transition:.2s;flex:0 0 auto}
+.sw input{appearance:none;-webkit-appearance:none;width:44px;height:25px;padding:0;border:0;border-radius:99px;background:#2a2a42;position:relative;cursor:pointer;transition:.2s;flex:0 0 auto}
 .sw input::after{content:'';position:absolute;top:3px;left:3px;width:19px;height:19px;border-radius:50%;background:#fff;transition:.2s}.sw input:checked{background:var(--g)}.sw input:checked::after{left:22px}
 .pv{max-height:100px;border-radius:10px;margin:2px 0;align-self:flex-start;border:1px solid var(--line)}.up{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.up input{padding:7px}
-table{width:100%;border-collapse:collapse}td{padding:12px 8px;border-top:1px solid var(--line);vertical-align:top}code{color:var(--a)}.req{font-size:12px;color:var(--mut)}
-.note{background:#ff3d8114;border:1px solid #ff3d8155;border-radius:12px;padding:10px 14px;margin-bottom:16px}.note a{color:var(--b);text-decoration:underline}
-#bar{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:40;width:min(640px,calc(100% - 24px));display:none;justify-content:space-between;align-items:center;gap:12px;background:rgba(20,16,38,.95);backdrop-filter:blur(14px);border:1px solid #ff3d8166;border-radius:16px;padding:12px 16px;box-shadow:0 16px 50px #000a}
+table{width:100%;border-collapse:collapse}td{padding:13px 8px;border-top:1px solid var(--line);vertical-align:top}code{color:var(--a)}.req{font-size:12.5px;color:var(--mut)}
+.note{background:#ff4d8d12;border:1px solid #ff4d8d55;border-radius:12px;padding:10px 14px;margin-bottom:18px}.note a{color:var(--b);text-decoration:underline}
+#bar{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:40;width:min(660px,calc(100% - 24px));display:none;justify-content:space-between;align-items:center;gap:12px;background:rgba(22,22,36,.96);backdrop-filter:blur(14px);border:1px solid #ff4d8d66;border-radius:14px;padding:12px 16px;box-shadow:0 18px 50px #000b}
 #bar.show{display:flex}#bar div{display:flex;gap:8px}
-#toast{position:fixed;top:76px;right:20px;z-index:50;background:#16a34a;padding:12px 18px;border-radius:12px;opacity:0;transform:translateY(-8px);transition:.3s;pointer-events:none}#toast.show{opacity:1;transform:none}#toast.bad{background:#dc2626}
+#toast{position:fixed;top:76px;right:20px;z-index:50;background:#16a34a;padding:12px 18px;border-radius:12px;opacity:0;transform:translateY(-8px);transition:.3s;pointer-events:none;font-weight:600}#toast.show{opacity:1;transform:none}#toast.bad{background:#dc2626}
+footer{text-align:center;color:#62627c;font-size:12.5px;padding:26px 20px 34px;border-top:1px solid var(--line)}
 @media(max-width:820px){
- .top{padding:10px 14px}.un{display:none}.layout{display:block;padding:14px 14px 150px}.grid,.grid3{grid-template-columns:1fr}
- aside{position:fixed;left:0;right:0;bottom:0;top:auto;z-index:30;flex-direction:row;overflow-x:auto;gap:2px;padding:8px 8px calc(8px + env(safe-area-inset-bottom));background:rgba(10,8,20,.94);backdrop-filter:blur(14px);border-top:1px solid var(--line)}
- aside a{flex:0 0 auto;flex-direction:column;gap:1px;font-size:11px;padding:6px 10px;min-width:68px;text-align:center;border-radius:10px}aside a.on{box-shadow:none}aside .back{margin:0;border:0}.gh{display:none}
- #bar{bottom:calc(78px + env(safe-area-inset-bottom))}#toast{right:12px;left:12px;text-align:center}.card{padding:16px}.hero{padding-top:40px}
+ .top{padding:0 14px}.un{display:none}.layout{display:block;padding:18px 14px 160px}.grid,.grid3{grid-template-columns:1fr}.ph h2{font-size:22px}
+ aside{position:fixed;left:0;right:0;bottom:0;top:auto;z-index:30;flex-direction:row;overflow-x:auto;gap:2px;padding:8px 8px calc(8px + env(safe-area-inset-bottom));background:rgba(10,10,16,.95);backdrop-filter:blur(16px);border-top:1px solid var(--line)}
+ aside a{flex:0 0 auto;flex-direction:column;gap:1px;font-size:11px;padding:6px 10px;min-width:68px;text-align:center;border-radius:10px}aside a.on{box-shadow:none}aside .back{margin:0;border:0}.gh,.gl{display:none}
+ #bar{bottom:calc(80px + env(safe-area-inset-bottom))}#toast{right:12px;left:12px;text-align:center}.card{padding:18px}.hero{padding-top:44px}footer{padding-bottom:100px}
 }
 </style></head><body>
-<header class="top"><a class="logo" href="/"><i class="orb"></i>ECLIPSE</a><div id="user"></div></header><main id="app"></main><div id="bar"></div><div id="toast"></div>
+<header class="top"><a class="logo" href="/"><i class="orb"></i>ECLIPSE</a><div id="user"></div></header><main id="app"></main><footer>© 2026 Eclipse Studio · Dashboard</footer><div id="bar"></div><div id="toast"></div>
 <script>
 const $=s=>document.querySelector(s);let ME,G,GID,TAB='tickets';
 const E=s=>(s??'').toString().replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -539,15 +544,17 @@ function bar(){const b=$('#bar');b.className=DIRTY.size?'show':'';b.innerHTML=DI
 function rsAdd(){G.conf.ticket_reasons.push({id:'',label:'Nouvelle raison',emoji:'❓',description:'',roles:[]});set('ticket_reasons',G.conf.ticket_reasons);render()}
 function rsDel(i){G.conf.ticket_reasons.splice(i,1);set('ticket_reasons',G.conf.ticket_reasons);render()}
 async function publish(){if(!await saveAll())return;try{await J(`/api/g/${GID}/panel`,{channel:$('#pch').value});toast('✅ Panneau envoyé')}catch(e){toast('❌ '+e.message,1)}}
-const NAV={tickets:['🎫','Tickets',tTickets],welcome:['👋','Bienvenue',tWelcome],perms:['🔐','Permissions',tPerms],autoroles:['🏷️','Rôles auto',tAuto],protect:['🛡️','Protections',tProtect],invites:['📨','Invitations',tInvites],general:['⚙️','Général',tGeneral]};
+const NAV={tickets:['🎫','Tickets','Raisons, rôles dédiés et apparence du support.',tTickets],welcome:['👋','Bienvenue','Messages d\'arrivée et de départ, carte et MP.',tWelcome],autoroles:['🏷️','Rôles auto','Rôles donnés automatiquement aux nouveaux arrivants.',tAuto],invites:['📨','Invitations','Anti-fake et classement des invitations.',tInvites],perms:['🔐','Permissions','Choisis qui peut utiliser chaque commande.',tPerms],protect:['🛡️','Protections','Anti-spam, anti-raid et filtres automatiques.',tProtect],general:['⚙️','Général','Salon de logs et rôles du staff.',tGeneral]};
+const GROUPS=[['Communauté',['tickets','welcome','autoroles','invites']],['Sécurité',['perms','protect']],['Serveur',['general']]];
 function render(){LS('ec_last',{gid:GID,tab:TAB});
- $('#app').innerHTML=`<div class="layout"><aside><div class="gh">${G.icon?`<img src="${G.icon}">`:`<i>${E(G.name[0])}</i>`}<span>${E(G.name)}</span></div>${Object.entries(NAV).map(([k,[i,n]])=>`<a class="${k==TAB?'on':''}" onclick="TAB='${k}';OPEN='';render();scrollTo(0,0)"><i>${i}</i><span>${n}</span></a>`).join('')}<a class="back" onclick="leave()"><i>←</i><span>Serveurs</span></a></aside><section>${DRAFTMSG?'<div class="note">📝 Brouillon non enregistré restauré. <a onclick="cancel()">Abandonner</a></div>':''}${NAV[TAB][2]()}</section></div>`;bar()}
+ const nv=k=>`<a class="${k==TAB?'on':''}" onclick="TAB='${k}';OPEN='';render();scrollTo(0,0)"><i>${NAV[k][0]}</i><span>${NAV[k][1]}</span></a>`;
+ $('#app').innerHTML=`<div class="layout"><aside><div class="gh">${G.icon?`<img src="${G.icon}">`:`<i>${E(G.name[0])}</i>`}<span>${E(G.name)}</span></div>${GROUPS.map(([g,ks])=>`<div class="gl">${g}</div>${ks.map(nv).join('')}`).join('')}<a class="back" onclick="leave()"><i>←</i><span>Serveurs</span></a></aside><section>${DRAFTMSG?'<div class="note">📝 Brouillon non enregistré restauré. <a onclick="cancel()">Abandonner</a></div>':''}<div class="ph"><h2>${NAV[TAB][0]} ${NAV[TAB][1]}</h2><p>${NAV[TAB][2]}</p></div>${NAV[TAB][3]()}</section></div>`;bar()}
 async function openGuild(id,tab){GID=id;G=await J('/api/g/'+id);TAB=tab||'tickets';DIRTY=new Set();DRAFTMSG=false;OPEN='';const dr=LS('ec_d_'+id);if(dr&&dr.dirty&&dr.dirty.length){G.conf=dr.conf;DIRTY=new Set(dr.dirty);DRAFTMSG=true}render()}
 async function cancel(){LS('ec_d_'+GID,null);await openGuild(GID,TAB)}
 function leave(){LS('ec_last',null);DIRTY=new Set();bar();servers()}
-function servers(){$('#app').innerHTML=`<div class="wrap"><h2>Tes serveurs</h2><div class="cards">${ME.guilds.map(g=>`<a class="gc" onclick="openGuild('${g.id}')">${g.icon?`<img src="${g.icon}">`:`<i>${E(g.name[0])}</i>`}<b>${E(g.name)}</b><span>Configurer →</span></a>`).join('')}<a class="gc" href="${ME.invite}" target="_blank"><i>＋</i><b>Ajouter le bot</b><span>Inviter sur un serveur</span></a></div></div>`}
+function servers(){$('#app').innerHTML=`<div class="wrap"><h2>Tes serveurs</h2><p class="sub">Choisis le serveur à configurer.</p><div class="cards">${ME.guilds.map(g=>`<a class="gc" onclick="openGuild('${g.id}')">${g.icon?`<img src="${g.icon}">`:`<i>${E(g.name[0])}</i>`}<b>${E(g.name)}</b><span>Configurer →</span></a>`).join('')}<a class="gc" href="${ME.invite}" target="_blank"><i>＋</i><b>Ajouter le bot</b><span>Inviter sur un serveur</span></a></div></div>`}
 (async()=>{ME=await J('/api/me');
- if(!ME.user){$('#app').innerHTML=`<div class="hero"><div class="eclipse"></div><h1>ECLIPSE</h1><p>Configure ton bot en quelques clics : tickets par raisons, bienvenue, permissions précises pour chaque commande.</p>${ME.configured?'<a class="btn" href="/login">Se connecter avec Discord</a>':'<p>⚠️ Dashboard non configuré (CLIENT_ID, CLIENT_SECRET, REDIRECT_URI).</p>'}<div class="feats"><div>🎫 Tickets par raisons</div><div>👋 Bienvenue façon Koya</div><div>🔐 Permissions précises</div><div>🛡️ Protections & invitations</div></div></div>`;return}
+ if(!ME.user){$('#app').innerHTML=`<div class="hero"><div class="eclipse"></div><h1>ECLIPSE</h1><p>Le bot tout-en-un pour protéger, animer et organiser ton serveur Discord — configuré en quelques clics.</p><div class="cta">${ME.configured?'<a class="btn" href="/login">Se connecter avec Discord</a>':''}<a class="btn ghost" href="${ME.invite}" target="_blank">Ajouter le bot</a></div></div><div class="feats"><div><i>🎫</i><b>Tickets par raisons</b><span>Un menu de raisons, chacune avec ses propres rôles et une transcription automatique.</span></div><div><i>👋</i><b>Bienvenue façon Koya</b><span>Messages, carte avec avatar, MP, départs et rôles automatiques.</span></div><div><i>📨</i><b>Invitations anti-fake</b><span>Classement, statistiques et détection des comptes suspects.</span></div><div><i>🔐</i><b>Permissions précises</b><span>Choisis les rôles autorisés pour chaque commande du bot.</span></div><div><i>🛡️</i><b>Protections</b><span>Anti-spam, anti-raid, anti-liens et anti-mentions réglables.</span></div><div><i>🌐</i><b>100 % depuis le web</b><span>Un dashboard sécurisé, utilisable aussi sur téléphone.</span></div></div>`;return}
  $('#user').innerHTML=`${ME.user.avatar?`<img src="https://cdn.discordapp.com/avatars/${ME.user.id}/${ME.user.avatar}.png?size=64">`:''}<span class="un">${E(ME.user.name)}</span><a href="/logout">Déconnexion</a>`;servers();
  const l=LS('ec_last');if(l&&NAV[l.tab]&&ME.guilds.some(g=>g.id==l.gid))openGuild(l.gid,l.tab).catch(()=>servers())})();
 </script></body></html>'''
