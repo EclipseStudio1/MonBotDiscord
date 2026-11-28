@@ -1,0 +1,4 @@
+.env
+data.json
+uploads/
+__pycache__/
