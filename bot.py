@@ -19,7 +19,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 from flask import Flask
 
-from dashboard import init_dashboard, pg_load, pg_restore_files, pg_save, upload_path
+from dashboard import BASE, init_dashboard, pg_load, pg_restore_files, pg_save, upload_path
 
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
@@ -157,6 +157,8 @@ def default_conf():
         "staff_role": None,
         "staff_roles": [],
         "ticket_counter": 0,
+        "updates_channel": None,
+        "updates_created": False,   # évite de recréer le salon s'il est supprimé volontairement
         "ticket_style": dict(DEFAULT_STYLE),
         "ticket_reasons": [],   # [{id, label, emoji, description, roles}]
         "perms": {},            # "commande": {"roles": [ids]}
@@ -1532,16 +1534,142 @@ class Bot(commands.Bot):
 bot = Bot()
 
 
+# ============================================================
+#  SALON PRIVÉ « ECLIPSE » : présentation + annonces de mises à jour
+# ============================================================
+VERSION = "2.0.0"
+# Pour annoncer une mise à jour : ajoute une entrée (version plus grande) puis redéploie.
+# Le message part tout seul dans le salon de chaque serveur, une seule fois.
+CHANGELOG = [
+    {"version": "2.0.0", "title": "Dashboard, tickets & bienvenue",
+     "intro": "Une grosse mise à jour pour configurer Eclipse **sans taper une seule commande**, directement depuis le site.",
+     "sections": [
+         ("🎛️", "Dashboard web", ["Connecte-toi avec Discord et configure tout depuis ton navigateur, même sur téléphone.",
+                                  "Permissions précises : choisis les rôles autorisés pour **chaque commande**."]),
+         ("🎫", "Tickets par raisons", ["Un menu de raisons, chacune avec ses propres rôles.",
+                                        "Une transcription du ticket est envoyée dans les logs à la fermeture."]),
+         ("👋", "Bienvenue façon Koya", ["Message personnalisable, **carte de bienvenue** avec l'avatar, MP et message de départ.",
+                                        "Rôles automatiques multiples pour les membres et pour les bots."]),
+         ("📨", "Invitations anti-fake", ["Classement, statistiques et détection des comptes suspects (compte récent, pseudo similaire…)."]),
+         ("🛡️", "Protections", ["Anti-spam, anti-liens, anti-majuscules, anti-mentions et anti-raid réglables en un clic."]),
+     ]},
+]
+CH_NAME = "🌑・eclipse_studiologs"
+CH_TOPIC = "ECLIPSE-UPDATES • Présentation du bot et annonces de mises à jour • Salon privé"
+
+
+def update_embed(entry: dict) -> discord.Embed:
+    body = "\n".join(f"## {e} {t}\n" + "\n".join(f"🔸 {x}" for x in bl) + "\n" for e, t, bl in entry["sections"])
+    embed = discord.Embed(title=f"🌑 Eclipse Update ({entry['version']})", color=0xFF7A3C, timestamp=discord.utils.utcnow(),
+                          description=f"**{entry['title']}** — {entry['intro']}\n\n{body}"[:4096])
+    embed.set_thumbnail(url=bot.user.display_avatar.url)
+    embed.set_footer(text="Eclipse Studio • Mise à jour")
+    return embed
+
+
+def intro_embeds() -> list:
+    e1 = discord.Embed(color=0xFF7A3C, title="🌑 Bienvenue sur Eclipse", description=(
+        "Merci d'avoir ajouté **Eclipse** à ton serveur ! 🎉\n\n"
+        "## ✨ À quoi sert le bot ?\n"
+        "Eclipse est un bot **tout-en-un** qui protège, anime et organise ton serveur : modération, tickets de support, "
+        "suivi des invitations, messages de bienvenue et protections automatiques. Tout se configure depuis un "
+        "**dashboard web** simple, sans connaître aucune commande.\n\n"
+        "## 🚀 Pour bien démarrer\n"
+        "🔸 **1.** Ouvre le dashboard (bouton ci-dessous) et connecte-toi avec Discord.\n"
+        "🔸 **2.** Choisis ton serveur, puis règle les **Rôles auto**, la **Bienvenue** et les **Protections**.\n"
+        "🔸 **3.** Crée tes **raisons de ticket**, puis envoie le panneau dans le salon de ton choix.\n"
+        "🔸 **4.** Tape `/aide` à tout moment pour voir toutes les commandes."))
+    e2 = discord.Embed(color=0xFF7A3C, description=(
+        "## 🧰 Ce que fait Eclipse\n"
+        "🛡️ **Modération** — `/ban` `/kick` `/timeout` `/warn` `/clear` `/lock` `/slowmode`…\n"
+        "🎫 **Tickets** — menu de raisons, rôles dédiés par raison, transcription à la fermeture.\n"
+        "📨 **Invitations** — classement, stats par membre, détection des faux comptes.\n"
+        "👋 **Bienvenue** — message façon Koya, carte avec avatar, MP, départs, rôles automatiques.\n"
+        "🚨 **Protections** — anti-spam, anti-liens, anti-majuscules, anti-mentions, anti-raid.\n"
+        "🔐 **Permissions** — choisis quels rôles peuvent utiliser **chaque** commande.\n\n"
+        "## 🔒 À propos de ce salon\n"
+        "Ce salon est **privé** : seuls le propriétaire du serveur et les administrateurs le voient. "
+        "Tu y recevras les **annonces de mises à jour** d'Eclipse.\n"
+        "Tu peux le renommer, le déplacer ou le supprimer — il ne sera pas recréé."))
+    e2.set_footer(text="Eclipse Studio")
+    return [e1, e2]
+
+
+def dash_view():
+    v = discord.ui.View()
+    if BASE.startswith("http"):
+        v.add_item(discord.ui.Button(label="Ouvrir le dashboard", emoji="🌐", url=BASE))
+    return v
+
+
+async def setup_updates_channel(guild: discord.Guild):
+    conf = get_conf(guild.id)
+    ch = guild.get_channel(conf.get("updates_channel") or 0)
+    if ch is None:   # salon retrouvé grâce à son sujet (utile si les données ont été effacées)
+        ch = next((c for c in guild.text_channels if (c.topic or "").startswith("ECLIPSE-UPDATES")), None)
+        if ch:
+            conf["updates_channel"], conf["updates_created"] = ch.id, True
+            save()
+    if ch is None:
+        if conf.get("updates_created"):
+            return
+        owner = guild.owner or await guild.fetch_member(guild.owner_id)
+        ow = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
+              guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True,
+                                                    read_message_history=True, manage_messages=True, manage_channels=True)}
+        if owner:
+            ow[owner] = discord.PermissionOverwrite(view_channel=True, read_message_history=True)
+        ch = await guild.create_text_channel(CH_NAME, overwrites=ow, topic=CH_TOPIC, reason="Salon d'annonces Eclipse")
+        conf["updates_channel"], conf["updates_created"] = ch.id, True
+        save()
+        first, view = None, dash_view()
+        for i, e in enumerate(intro_embeds()):
+            m = await ch.send(embed=e, view=view if i == 1 else None)
+            first = first or m
+        try:
+            await first.pin()
+        except discord.HTTPException:
+            pass
+        await ch.send(embed=update_embed(CHANGELOG[-1]), view=dash_view())
+        return
+    # Versions déjà annoncées = lues dans l'historique du salon (résiste à une perte de données)
+    seen = set()
+    async for m in ch.history(limit=60):
+        for e in m.embeds:
+            mt = re.search(r"Eclipse Update \((\d+(?:\.\d+)*)\)", e.title or "")
+            if mt:
+                seen.add(mt.group(1))
+    for entry in CHANGELOG:
+        if entry["version"] not in seen:
+            await ch.send(embed=update_embed(entry), view=dash_view())
+
+
+async def setup_all_updates():
+    for g in list(bot.guilds):
+        try:
+            await setup_updates_channel(g)
+        except Exception as e:
+            print(f"Salon Eclipse ({g.name}) :", e)
+        await asyncio.sleep(1)
+
+
 @bot.event
 async def on_ready():
     print(f"✅ Connecté en tant que {bot.user}")
     for g in bot.guilds:
         await snapshot_invites(g)
+    if not getattr(bot, "_updates_started", False):
+        bot._updates_started = True
+        bot.loop.create_task(setup_all_updates())
 
 
 @bot.event
 async def on_guild_join(guild: discord.Guild):
     await snapshot_invites(guild)
+    try:
+        await setup_updates_channel(guild)
+    except Exception as e:
+        print(f"Salon Eclipse ({guild.name}) :", e)
 
 
 @bot.event
