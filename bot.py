@@ -149,6 +149,7 @@ def default_conf():
         "log_channel": None,
         "ticket_category": None,
         "staff_role": None,
+        "staff_roles": [],
         "ticket_counter": 0,
         "ticket_style": dict(DEFAULT_STYLE),
         "ticket_reasons": [],   # [{id, label, emoji, description, roles}]
@@ -306,7 +307,8 @@ def is_staff(member: discord.Member, conf: dict) -> bool:
     p = member.guild_permissions
     if p.administrator or p.manage_messages:
         return True
-    return bool(conf["staff_role"]) and any(r.id == conf["staff_role"] for r in member.roles)
+    ids = set(conf.get("staff_roles", [])) | ({conf["staff_role"]} if conf["staff_role"] else set())
+    return any(r.id in ids for r in member.roles)
 
 
 def ticket_staff(member: discord.Member, conf: dict, channel) -> bool:
@@ -439,7 +441,7 @@ def build_panel(guild: discord.Guild, user_id: int):
     embed = discord.Embed(title=f"⚙️ Réglages — {guild.name}", description=status, color=0x5865F2)
     embed.add_field(name="📜 Salon de logs", value=f"<#{conf['log_channel']}>" if conf["log_channel"] else "Non défini")
     embed.add_field(name="🎫 Catégorie des tickets", value=f"<#{conf['ticket_category']}>" if conf["ticket_category"] else "Non définie")
-    embed.add_field(name="🛡️ Rôle staff", value=f"<@&{conf['staff_role']}>" if conf["staff_role"] else "Non défini")
+    embed.add_field(name="🛡️ Rôle staff", value=" ".join(f"<@&{i}>" for i in conf.get("staff_roles", []) + ([conf["staff_role"]] if conf["staff_role"] else [])) or "Non défini")
     embed.add_field(name=f"🔧 Module sélectionné : {title_sel}", value=detail, inline=False)
     embed.set_footer(text="1) Choisis un module  2) Choisis son intensité")
 
@@ -504,10 +506,11 @@ class CategorySelect(discord.ui.ChannelSelect):
 
 class StaffSelect(discord.ui.RoleSelect):
     def __init__(self):
-        super().__init__(placeholder="🛡️ Choisir le rôle staff", row=4)
+        super().__init__(placeholder="🛡️ Choisir les rôles staff", min_values=1, max_values=10, row=4)
 
     async def callback(self, interaction: discord.Interaction):
-        get_conf(interaction.guild_id)["staff_role"] = self.values[0].id
+        conf = get_conf(interaction.guild_id)
+        conf["staff_roles"], conf["staff_role"] = [r.id for r in self.values], None
         save()
         await refresh(interaction)
 
@@ -779,9 +782,10 @@ async def open_ticket(interaction: discord.Interaction, reason_id: str = "suppor
         interaction.user: perms,
         guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, manage_channels=True),
     }
-    staff = guild.get_role(conf["staff_role"]) if conf["staff_role"] else None
-    if staff:
-        overwrites[staff] = perms
+    staff_ids = conf.get("staff_roles", []) + ([conf["staff_role"]] if conf["staff_role"] else [])
+    staff_roles = [r for r in (guild.get_role(i) for i in staff_ids) if r]
+    for r in staff_roles:
+        overwrites[r] = perms
     rroles = [r for r in (guild.get_role(i) for i in reason.get("roles", [])) if r]
     for r in rroles:
         overwrites[r] = perms
@@ -798,7 +802,7 @@ async def open_ticket(interaction: discord.Interaction, reason_id: str = "suppor
     )
 
     embed = build_ticket_embed(conf["ticket_style"], guild, interaction.user, number, reason["label"])
-    mention = interaction.user.mention + " " + " ".join(r.mention for r in (rroles or ([staff] if staff else [])))
+    mention = interaction.user.mention + " " + " ".join(r.mention for r in (rroles or staff_roles))
     await channel.send(content=mention, embed=embed, view=TicketControlView())
     await send_log(guild, conf, "🎫 Ticket ouvert", f"{interaction.user.mention} a ouvert {channel.mention} (#{number:04d})", 0x57F287)
     await interaction.followup.send(f"✅ Ticket créé : {channel.mention}", ephemeral=True)
@@ -1328,7 +1332,7 @@ def welcome_status_embed(guild: discord.Guild, w: dict) -> discord.Embed:
     embed.add_field(name="📥 Bienvenue", value=f"{onoff(w['enabled'])}\n{wel_ch}")
     embed.add_field(name="📤 Départ", value=f"{onoff(w['leave_enabled'])}\n{leave_ch}")
     embed.add_field(name="✉️ Message privé", value=onoff(w["dm_enabled"]))
-    embed.add_field(name="🏷️ Rôle automatique", value=f"<@&{w['autorole']}>" if w["autorole"] else "Aucun", inline=False)
+    embed.add_field(name="🏷️ Rôle automatique", value=" ".join(f"<@&{i}>" for i in w.get("autoroles", []) + ([w["autorole"]] if w["autorole"] else [])) or "Aucun", inline=False)
     embed.set_footer(text="Variables : {user} {user.name} {server} {count} {created} {inviter} {inviter.name} {inviter.total}")
     return embed
 
@@ -1363,10 +1367,11 @@ class WelcomeChannelSelect(discord.ui.ChannelSelect):
 
 class WelcomeRoleSelect(discord.ui.RoleSelect):
     def __init__(self):
-        super().__init__(placeholder="🏷️ Rôle automatique à l'arrivée", row=2)
+        super().__init__(placeholder="🏷️ Rôles automatiques à l'arrivée", min_values=1, max_values=10, row=2)
 
     async def callback(self, interaction: discord.Interaction):
-        get_conf(interaction.guild_id)["welcome"]["autorole"] = self.values[0].id
+        w = get_conf(interaction.guild_id)["welcome"]
+        w["autoroles"], w["autorole"] = [r.id for r in self.values], None
         save()
         await refresh_welcome(interaction)
 
