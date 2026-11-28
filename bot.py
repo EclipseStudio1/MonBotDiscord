@@ -19,7 +19,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 from flask import Flask
 
-from dashboard import init_dashboard
+from dashboard import init_dashboard, upload_path
 
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
@@ -102,6 +102,12 @@ DEFAULT_WELCOME = {
     "enabled": False,
     "channel": None,
     "autorole": None,
+    "autoroles": [],
+    "bot_roles": [],
+    "card_enabled": False,
+    "card_bg": "",
+    "card_title": "Bienvenue",
+    "card_subtitle": "Membre n°{count}",
     "content": "{user}",
     "title": "👋 Bienvenue sur {server} !",
     "description": (
@@ -1244,6 +1250,50 @@ def welcome_embed(guild: discord.Guild, member: discord.Member, w: dict, info: O
     return embed
 
 
+def draw_card(avatar_bytes: bytes, name: str, title: str, subtitle: str, bg_path):
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+    W, H = 900, 300
+    if bg_path:
+        bg = ImageOps.fit(Image.open(bg_path).convert("RGB"), (W, H))
+    else:
+        bg = Image.new("RGB", (W, H), (8, 6, 16))
+        glow = ImageDraw.Draw(bg)
+        for i in range(12):
+            glow.ellipse((620 - i * 22, 150 - i * 22, 860 + i * 22, 390 + i * 22), outline=(255, 90 + i * 6, 40 + i * 14), width=2)
+    bg = Image.blend(bg, Image.new("RGB", (W, H), (0, 0, 0)), 0.4)
+    av = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA").resize((200, 200))
+    mask = Image.new("L", (200, 200), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, 199, 199), fill=255)
+    bg.paste(av, (50, 50), mask)
+    d = ImageDraw.Draw(bg)
+    d.ellipse((44, 44, 256, 256), outline=(255, 154, 60), width=6)
+    d.text((290, 70), title.upper()[:30], font=ImageFont.load_default(size=30), fill=(255, 154, 60))
+    d.text((290, 112), name[:16], font=ImageFont.load_default(size=60), fill=(255, 255, 255))
+    d.text((290, 200), subtitle[:40], font=ImageFont.load_default(size=28), fill=(210, 210, 230))
+    buf = io.BytesIO()
+    bg.save(buf, "PNG")
+    buf.seek(0)
+    return buf
+
+
+async def make_card(member: discord.Member, w: dict) -> discord.File:
+    v = member_vars(member)
+    avatar = await member.display_avatar.replace(size=256, format="png").read()
+    buf = await asyncio.to_thread(draw_card, avatar, member.display_name, fmt(w["card_title"], v),
+                                  fmt(w["card_subtitle"], v), upload_path(w.get("card_bg")))
+    return discord.File(buf, "welcome.png")
+
+
+async def give_roles(member: discord.Member, ids: list):
+    me_top = member.guild.me.top_role
+    roles = [r for r in (member.guild.get_role(i) for i in ids) if r and r < me_top and not r.managed]
+    if roles:
+        try:
+            await member.add_roles(*roles, reason="Rôles automatiques")
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+
 async def send_welcome(member: discord.Member, conf: dict, info: dict):
     w = conf["welcome"]
     guild = member.guild
@@ -1251,9 +1301,16 @@ async def send_welcome(member: discord.Member, conf: dict, info: dict):
         ch = guild.get_channel(w["channel"])
         if ch:
             try:
+                embed, file = welcome_embed(guild, member, w, info, "welcome"), None
+                if w.get("card_enabled"):
+                    try:
+                        file = await make_card(member, w)
+                        embed.set_image(url="attachment://welcome.png")
+                    except Exception as e:
+                        print("carte de bienvenue :", e)
                 await ch.send(
                     content=fmt(w["content"], member_vars(member, info))[:2000] or None,
-                    embed=welcome_embed(guild, member, w, info, "welcome"),
+                    embed=embed, file=file,
                     allowed_mentions=discord.AllowedMentions(users=True),
                 )
             except discord.HTTPException:
@@ -2436,6 +2493,7 @@ async def check_raid(member: discord.Member, conf: dict) -> bool:
 @bot.event
 async def on_member_join(member: discord.Member):
     if member.bot:
+        await give_roles(member, get_conf(member.guild.id)["welcome"].get("bot_roles", []))
         return
     conf = get_conf(member.guild.id)
     if await check_raid(member, conf):
@@ -2444,13 +2502,7 @@ async def on_member_join(member: discord.Member):
     info = await track_join(member, conf)
 
     w = conf["welcome"]
-    if w["autorole"]:
-        role = member.guild.get_role(w["autorole"])
-        if role:
-            try:
-                await member.add_roles(role, reason="Rôle automatique de bienvenue")
-            except (discord.Forbidden, discord.HTTPException):
-                pass
+    await give_roles(member, w.get("autoroles", []) + ([w["autorole"]] if w.get("autorole") else []))
 
     # Log détaillé de l'arrivée
     age = (discord.utils.utcnow() - member.created_at).days
