@@ -19,7 +19,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 from flask import Flask
 
-from dashboard import init_dashboard, upload_path
+from dashboard import init_dashboard, pg_load, pg_restore_files, pg_save, upload_path
 
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
@@ -47,6 +47,10 @@ try:
         DB = json.load(f)
 except (FileNotFoundError, json.JSONDecodeError):
     DB = {}
+_remote = pg_load()   # base Postgres (variable DATABASE_URL) : survit aux redéploiements
+if _remote is not None:
+    DB = _remote
+pg_restore_files()
 
 
 _SAVE_LOCK = Lock()
@@ -56,8 +60,10 @@ def save():
     with _SAVE_LOCK:
         for _ in range(5):
             try:
+                payload = json.dumps(DB, indent=2, ensure_ascii=False)
                 with open(DB_FILE, "w", encoding="utf-8") as f:
-                    json.dump(DB, f, indent=2, ensure_ascii=False)
+                    f.write(payload)
+                pg_save(payload)
                 return
             except RuntimeError:   # dict modifié par un autre thread pendant l'écriture
                 time.sleep(0.05)
