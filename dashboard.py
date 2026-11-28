@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import json
 import io
 import os
 import re
@@ -8,7 +9,7 @@ import time
 import uuid
 from collections import defaultdict
 from datetime import timedelta
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode, urlparse
 
 import requests
 from discord import app_commands
@@ -67,6 +68,77 @@ def num(v, lo, hi, default):
         return default
 
 
+DATABASE_URL = os.getenv("DATABASE_URL", "")
+PG_READY = False   # tant que la lecture initiale a échoué, on n'écrase JAMAIS la base distante
+
+
+def _pg():
+    import ssl
+    import pg8000.native
+    u = urlparse(DATABASE_URL)
+    c = pg8000.native.Connection(unquote(u.username or ""), password=unquote(u.password or ""), host=u.hostname,
+                                 port=u.port or 5432, database=u.path.lstrip("/"),
+                                 ssl_context=ssl.create_default_context(), timeout=8)
+    c.run("CREATE TABLE IF NOT EXISTS kv (k text PRIMARY KEY, v text)")
+    c.run("CREATE TABLE IF NOT EXISTS files (name text PRIMARY KEY, data bytea)")
+    return c
+
+
+def pg_load():
+    global PG_READY
+    if not DATABASE_URL:
+        return None
+    for _ in range(3):
+        try:
+            c = _pg()
+            rows = c.run("SELECT v FROM kv WHERE k = 'db'")
+            c.close()
+            PG_READY = True
+            return json.loads(rows[0][0]) if rows else None
+        except Exception as e:
+            print("Base de données (lecture) :", e)
+            time.sleep(2)
+    return None
+
+
+def pg_save(payload):
+    if not (DATABASE_URL and PG_READY):
+        return
+    try:
+        c = _pg()
+        c.run("INSERT INTO kv (k, v) VALUES ('db', :v) ON CONFLICT (k) DO UPDATE SET v = :v", v=payload)
+        c.close()
+    except Exception as e:
+        print("Base de données (écriture) :", e)
+
+
+def pg_put_file(name, data):
+    if not (DATABASE_URL and PG_READY):
+        return
+    try:
+        c = _pg()
+        c.run("INSERT INTO files (name, data) VALUES (:n, :d) ON CONFLICT (name) DO UPDATE SET data = :d", n=name, d=data)
+        c.close()
+    except Exception as e:
+        print("Base de données (fichier) :", e)
+
+
+def pg_restore_files():
+    if not (DATABASE_URL and PG_READY):
+        return
+    try:
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        c = _pg()
+        for name, data in c.run("SELECT name, data FROM files"):
+            p = os.path.join(UPLOAD_DIR, name)
+            if re.fullmatch(NAME_RE, name) and not os.path.exists(p):
+                with open(p, "wb") as f:
+                    f.write(bytes(data))
+        c.close()
+    except Exception as e:
+        print("Base de données (restauration) :", e)
+
+
 PERMS = 1099914407030   # permissions minimales demandées au bot (pas Administrateur)
 DANGER = ("administrator", "manage_guild", "manage_roles", "manage_channels", "manage_messages", "kick_members",
           "ban_members", "moderate_members", "mention_everyone", "manage_webhooks", "manage_nicknames")
@@ -95,7 +167,7 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
     app.secret_key = os.getenv("SECRET_KEY") or secrets.token_hex(32)
     app.config.update(SESSION_COOKIE_NAME="__Host-eclipse" if https else "eclipse", SESSION_COOKIE_SAMESITE="Lax",
                       SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=https,
-                      PERMANENT_SESSION_LIFETIME=timedelta(hours=8), MAX_CONTENT_LENGTH=3 * 1024 * 1024)
+                      PERMANENT_SESSION_LIFETIME=timedelta(days=14), MAX_CONTENT_LENGTH=3 * 1024 * 1024)
 
     @app.before_request
     def protect():
@@ -229,6 +301,7 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
         name = f"{g.id}_{secrets.token_hex(8)}.{ext}"
         with open(os.path.join(UPLOAD_DIR, name), "wb") as f:
             f.write(data)
+        pg_put_file(name, data)
         return jsonify(url=f"{BASE}/img/{name}")
 
     # ---------- API ----------
@@ -361,32 +434,57 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
         return jsonify(ok=True)
 
 
-PAGE = r'''<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+PAGE = r'''<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#06050b">
 <title>Eclipse — Dashboard</title><style>
-:root{--bg:#06050b;--card:#100e1a;--line:#241f38;--tx:#eceaf5;--mut:#8b86a3;--g:linear-gradient(120deg,#ff9a3c,#ff3d81 55%,#8b5cf6)}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(1200px 600px at 50% -10%,#2a1240 0,transparent 60%),var(--bg);color:var(--tx);font:15px/1.5 system-ui,Segoe UI,sans-serif;min-height:100vh}
-a{color:inherit;text-decoration:none;cursor:pointer}.top{display:flex;justify-content:space-between;align-items:center;padding:14px 28px;border-bottom:1px solid var(--line);backdrop-filter:blur(10px)}
-.logo{font-weight:800;letter-spacing:.2em;display:flex;align-items:center;gap:10px}.orb{width:22px;height:22px;border-radius:50%;background:#000;box-shadow:0 0 0 2px #ff9a3c88,0 0 14px 3px #ff3d8199}
-#user{display:flex;gap:12px;align-items:center;color:var(--mut)}#user img{width:30px;border-radius:50%}
-.hero{text-align:center;padding:70px 20px}.eclipse{width:min(52vw,300px);aspect-ratio:1;margin:0 auto 36px;border-radius:50%;background:#000;box-shadow:0 0 0 3px #ffb36a55,0 0 50px 10px #ff7a1877,0 0 140px 40px #ff3d8155,0 0 260px 80px #8b5cf633}
-h1{font-size:clamp(34px,6vw,60px);margin:0 0 10px;background:var(--g);-webkit-background-clip:text;background-clip:text;color:transparent}.hero p{color:var(--mut);max-width:520px;margin:0 auto 30px}
-button,.btn{border:0;border-radius:10px;padding:10px 20px;font:600 14px inherit;font-family:inherit;color:#fff;background:var(--g);cursor:pointer;display:inline-block}
-.ghost{background:transparent;border:1px solid var(--line);color:var(--mut)}.wrap{max-width:1000px;margin:0 auto;padding:30px 20px}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:16px}.gc{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px;display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center;transition:.2s}
-.gc:hover{border-color:#ff3d81;transform:translateY(-3px);box-shadow:0 10px 40px #ff3d8122}.gc img,.gc i{width:64px;height:64px;border-radius:50%;background:#1b1730;display:grid;place-items:center;font:700 26px sans-serif}.gc span{color:var(--mut);font-size:13px}
-.layout{display:grid;grid-template-columns:230px 1fr;gap:24px;max-width:1150px;margin:0 auto;padding:24px 20px}aside{display:flex;flex-direction:column;gap:6px;position:sticky;top:20px;align-self:start}
-aside a{padding:10px 14px;border-radius:10px;color:var(--mut)}aside a.on,aside a:hover{background:var(--card);color:var(--tx);box-shadow:inset 3px 0 #ff3d81}.gh{display:flex;gap:10px;align-items:center;padding:6px 14px 14px}.gh img{width:34px;border-radius:50%}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px;margin-bottom:18px}.card h3{margin:0 0 14px}small{color:var(--mut);font-weight:400}
-label{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--mut);margin-bottom:12px}input,textarea,select{background:#0a0912;border:1px solid var(--line);color:var(--tx);border-radius:9px;padding:9px 11px;font:inherit}
-input:focus,textarea:focus,select:focus{outline:0;border-color:#ff3d81}.grid{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}.grid3{display:grid;grid-template-columns:80px 1fr 2fr;gap:0 12px}
-.reason{border:1px dashed var(--line);border-radius:12px;padding:14px;margin-bottom:12px}.chips{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 10px;align-items:center}
-.chip{border:1px solid var(--c);color:var(--c);border-radius:99px;padding:2px 10px;font-size:13px}.chip b{cursor:pointer;margin-left:6px}.chips select{padding:3px 8px;font-size:13px}
-.sw{flex-direction:row;align-items:center;gap:10px;color:var(--tx)}.sw input{width:18px;height:18px;accent-color:#ff3d81}table{width:100%;border-collapse:collapse}td{padding:10px 8px;border-top:1px solid var(--line);vertical-align:top}
-code{color:#ff9a3c}.req{font-size:12px;color:var(--mut)}#toast{position:fixed;bottom:24px;right:24px;background:#16a34a;padding:12px 18px;border-radius:12px;opacity:0;transition:.3s;pointer-events:none}#toast.show{opacity:1}#toast.bad{background:#dc2626}
-.pv{max-height:90px;border-radius:8px;margin:4px 0;align-self:flex-start}.up{display:flex;gap:8px;align-items:center}
-@media(max-width:760px){.layout{grid-template-columns:1fr}aside{flex-direction:row;flex-wrap:wrap;position:static}.grid,.grid3{grid-template-columns:1fr}}
+:root{--bg:#06050b;--card:#0f0d19;--card2:#17142b;--line:#2a2444;--tx:#eceaf5;--mut:#9690b0;--a:#ff7a3c;--b:#ff3d81;--c:#8b5cf6;--g:linear-gradient(120deg,var(--a),var(--b) 55%,var(--c))}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}html{scroll-behavior:smooth}
+body{margin:0;background:radial-gradient(900px 500px at 85% -10%,#3b1452aa,transparent 60%),radial-gradient(700px 420px at -10% 8%,#5b1e1066,transparent 60%),var(--bg);background-attachment:fixed;color:var(--tx);font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;min-height:100vh}
+a{color:inherit;text-decoration:none;cursor:pointer}
+.top{position:sticky;top:0;z-index:20;display:flex;justify-content:space-between;align-items:center;padding:12px 24px;border-bottom:1px solid var(--line);background:rgba(6,5,11,.72);backdrop-filter:blur(14px)}
+.logo{font-weight:800;letter-spacing:.22em;display:flex;align-items:center;gap:10px}.orb{width:22px;height:22px;border-radius:50%;background:#000;box-shadow:0 0 0 2px #ff9a3c88,0 0 14px 3px #ff3d8199}
+#user{display:flex;gap:12px;align-items:center;color:var(--mut)}#user img{width:30px;height:30px;border-radius:50%}#user a{color:var(--b)}
+.hero{text-align:center;padding:64px 20px 40px}.eclipse{width:min(52vw,280px);aspect-ratio:1;margin:0 auto 34px;border-radius:50%;background:#000;box-shadow:0 0 0 3px #ffb36a55,0 0 50px 10px #ff7a1877,0 0 140px 40px #ff3d8155,0 0 260px 80px #8b5cf633;animation:pulse 6s ease-in-out infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 3px #ffb36a77,0 0 70px 14px #ff7a1899,0 0 170px 50px #ff3d8166,0 0 300px 90px #8b5cf644}}
+h1{font-size:clamp(34px,7vw,64px);margin:0 0 10px;letter-spacing:.06em;background:var(--g);-webkit-background-clip:text;background-clip:text;color:transparent}h2{margin:0 0 18px}.hero p{color:var(--mut);max-width:520px;margin:0 auto 28px}
+.feats{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;max-width:860px;margin:40px auto 0}.feats div{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+button,.btn{border:0;border-radius:11px;padding:10px 20px;font:600 14px system-ui,sans-serif;color:#fff;background:var(--g);cursor:pointer;display:inline-block;transition:.15s;box-shadow:0 6px 22px #ff3d8133}
+button:hover,.btn:hover{filter:brightness(1.1);transform:translateY(-1px)}button:active{transform:none}.ghost{background:transparent;border:1px solid var(--line);color:var(--mut);box-shadow:none}.ghost:hover{color:var(--tx);border-color:var(--b)}.sm{padding:4px 12px;font-size:13px}
+.wrap{max-width:1000px;margin:0 auto;padding:30px 20px}.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:16px}
+.gc{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px 16px;display:flex;flex-direction:column;gap:8px;align-items:center;text-align:center;transition:.2s}
+.gc:hover{border-color:var(--b);transform:translateY(-4px);box-shadow:0 14px 44px #ff3d8122}.gc img,.gc i{width:68px;height:68px;border-radius:50%;background:var(--card2);display:grid;place-items:center;font:700 26px sans-serif;font-style:normal}.gc span{color:var(--mut);font-size:13px}
+.layout{display:grid;grid-template-columns:230px 1fr;gap:26px;max-width:1150px;margin:0 auto;padding:24px 20px 110px}
+aside{display:flex;flex-direction:column;gap:4px;position:sticky;top:78px;align-self:start}
+aside a{display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:12px;color:var(--mut);transition:.15s}aside a i{font-style:normal;width:22px;text-align:center}
+aside a:hover{background:var(--card);color:var(--tx)}aside a.on{background:var(--card2);color:#fff;box-shadow:inset 3px 0 var(--b)}aside .back{margin-top:10px;border:1px dashed var(--line)}
+.gh{display:flex;gap:10px;align-items:center;padding:4px 14px 14px;font-weight:700}.gh img,.gh i{width:36px;height:36px;border-radius:50%;background:var(--card2);display:grid;place-items:center;font-style:normal}
+section{min-width:0}.card{position:relative;overflow:hidden;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px;margin-bottom:18px}
+.card::before{content:'';position:absolute;inset:0 0 auto 0;height:2px;background:var(--g);opacity:.75}.card h3{margin:0 0 14px;font-size:17px}small{color:var(--mut);font-weight:400}
+label{display:flex;flex-direction:column;gap:6px;font-size:13px;color:var(--mut);margin-bottom:12px}
+input,textarea,select{background:#0a0912;border:1px solid var(--line);color:var(--tx);border-radius:10px;padding:10px 12px;font:inherit;max-width:100%}
+input:focus,textarea:focus,select:focus{outline:0;border-color:var(--b);box-shadow:0 0 0 3px #ff3d8120}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:0 16px}.grid3{display:grid;grid-template-columns:80px 1fr 2fr;gap:0 12px}
+.reason{border:1px dashed var(--line);border-radius:14px;padding:14px;margin-bottom:12px;background:#0b0914}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 10px;align-items:center}.cc{display:contents}
+.chip{border:1px solid var(--c);color:var(--c);background:#ffffff08;border-radius:99px;padding:2px 6px 2px 12px;font-size:13px}.chip b{cursor:pointer;margin-left:6px;padding:0 5px;border-radius:50%}.chip b:hover{background:#ffffff22}
+.rl{max-height:250px;overflow:auto;border:1px solid var(--line);border-radius:12px;padding:8px;background:#0a0912;display:grid;gap:2px;margin-bottom:10px}.rl>input{margin-bottom:6px}
+.ck{flex-direction:row;align-items:center;gap:10px;padding:7px 8px;border-radius:8px;margin:0;color:var(--tx);cursor:pointer}.ck:hover{background:var(--card2)}.ck input{accent-color:var(--b);width:17px;height:17px;padding:0}
+.sw{flex-direction:row;align-items:center;gap:12px;color:var(--tx);cursor:pointer}
+.sw input{appearance:none;-webkit-appearance:none;width:44px;height:25px;padding:0;border:0;border-radius:99px;background:#2a2444;position:relative;cursor:pointer;transition:.2s;flex:0 0 auto}
+.sw input::after{content:'';position:absolute;top:3px;left:3px;width:19px;height:19px;border-radius:50%;background:#fff;transition:.2s}.sw input:checked{background:var(--g)}.sw input:checked::after{left:22px}
+.pv{max-height:100px;border-radius:10px;margin:2px 0;align-self:flex-start;border:1px solid var(--line)}.up{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.up input{padding:7px}
+table{width:100%;border-collapse:collapse}td{padding:12px 8px;border-top:1px solid var(--line);vertical-align:top}code{color:var(--a)}.req{font-size:12px;color:var(--mut)}
+.note{background:#ff3d8114;border:1px solid #ff3d8155;border-radius:12px;padding:10px 14px;margin-bottom:16px}.note a{color:var(--b);text-decoration:underline}
+#bar{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:40;width:min(640px,calc(100% - 24px));display:none;justify-content:space-between;align-items:center;gap:12px;background:rgba(20,16,38,.95);backdrop-filter:blur(14px);border:1px solid #ff3d8166;border-radius:16px;padding:12px 16px;box-shadow:0 16px 50px #000a}
+#bar.show{display:flex}#bar div{display:flex;gap:8px}
+#toast{position:fixed;top:76px;right:20px;z-index:50;background:#16a34a;padding:12px 18px;border-radius:12px;opacity:0;transform:translateY(-8px);transition:.3s;pointer-events:none}#toast.show{opacity:1;transform:none}#toast.bad{background:#dc2626}
+@media(max-width:820px){
+ .top{padding:10px 14px}.un{display:none}.layout{display:block;padding:14px 14px 150px}.grid,.grid3{grid-template-columns:1fr}
+ aside{position:fixed;left:0;right:0;bottom:0;top:auto;z-index:30;flex-direction:row;overflow-x:auto;gap:2px;padding:8px 8px calc(8px + env(safe-area-inset-bottom));background:rgba(10,8,20,.94);backdrop-filter:blur(14px);border-top:1px solid var(--line)}
+ aside a{flex:0 0 auto;flex-direction:column;gap:1px;font-size:11px;padding:6px 10px;min-width:68px;text-align:center;border-radius:10px}aside a.on{box-shadow:none}aside .back{margin:0;border:0}.gh{display:none}
+ #bar{bottom:calc(78px + env(safe-area-inset-bottom))}#toast{right:12px;left:12px;text-align:center}.card{padding:16px}.hero{padding-top:40px}
+}
 </style></head><body>
-<header class="top"><a class="logo" href="/"><i class="orb"></i>ECLIPSE</a><div id="user"></div></header><main id="app"></main><div id="toast"></div>
+<header class="top"><a class="logo" href="/"><i class="orb"></i>ECLIPSE</a><div id="user"></div></header><main id="app"></main><div id="bar"></div><div id="toast"></div>
 <script>
 const $=s=>document.querySelector(s);let ME,G,GID,TAB='tickets';
 const E=s=>(s??'').toString().replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -394,23 +492,29 @@ async function J(u,b){const r=await fetch(u,b?{method:'POST',headers:{'Content-T
  if(r.status==401){location='/login';return}const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);return j}
 function toast(m,bad){const t=$('#toast');t.textContent=m;t.className='show'+(bad?' bad':'');setTimeout(()=>t.className='',2600)}
 const get=p=>p.split('.').reduce((o,k)=>o?.[k],G.conf);
-function set(p,v){const k=p.split('.'),l=k.pop();k.reduce((o,x)=>o[x],G.conf)[l]=v}
+let DIRTY=new Set(),OPEN='',DRAFTMSG=false;
+const SEC={ticket_category:'tickets',ticket_style:'tickets',ticket_reasons:'tickets',welcome:'welcome',perms:'perms',modules:'protect',invites:'invites',log_channel:'general',staff_roles:'general'};
+const LS=(k,v)=>{try{if(v===undefined)return JSON.parse(localStorage.getItem(k));v===null?localStorage.removeItem(k):localStorage.setItem(k,JSON.stringify(v))}catch(e){}};
+function set(p,v){const k=p.split('.'),l=k.pop();k.reduce((o,x)=>o[x],G.conf)[l]=v;DIRTY.add(SEC[p.split('.')[0]]||'general');LS('ec_d_'+GID,{conf:G.conf,dirty:[...DIRTY]});bar()}
 const inp=(p,l,o={})=>`<label>${l}${o.a?`<textarea rows="${o.a}" oninput="set('${p}',this.value)">${E(get(p))}</textarea>`:`<input value="${E(get(p))}" oninput="set('${p}',this.value)">`}</label>`;
 const chk=(p,l)=>`<label class="sw"><input type="checkbox" ${get(p)?'checked':''} onchange="set('${p}',this.checked)">${l}</label>`;
 const pick=(p,l,list)=>`<label>${l}<select onchange="set('${p}',this.value||null)"><option value="">— Aucun —</option>${list.map(x=>`<option value="${x.id}" ${get(p)==x.id?'selected':''}>${E(x.name)}</option>`).join('')}</select></label>`;
-function chips(p){const a=get(p)||[];return `<div class="chips">${a.map(id=>{const r=G.roles.find(x=>x.id==id);return `<span class="chip" style="--c:${r?r.color:'#888'}">${E(r?r.name:id)}<b onclick="rm('${p}','${id}')">×</b></span>`}).join('')}<select onchange="add('${p}',this.value)"><option value="">+ rôle</option>${G.roles.filter(r=>!a.includes(r.id)).map(r=>`<option value="${r.id}">${E(r.name)}</option>`).join('')}</select></div>`}
-function add(p,v){if(!v)return;set(p,[...(get(p)||[]),v]);render()}
-function rm(p,v){set(p,get(p).filter(x=>x!=v));render()}
+const rid=p=>'rp_'+p.replace(/[^a-z0-9]/gi,'_');
+const chipsH=p=>(get(p)||[]).map(id=>{const r=G.roles.find(x=>x.id==id);return `<span class="chip" style="--c:${r?r.color:'#888'}">${E(r?r.name:'rôle supprimé')}<b onclick="rm('${p}','${id}')">×</b></span>`}).join('')||'<span class="req">Aucun rôle choisi</span>';
+function chips(p){const a=get(p)||[],o=OPEN==p;return `<div class="rp" id="${rid(p)}"><div class="chips"><span id="${rid(p)}c" class="cc">${chipsH(p)}</span><button class="ghost sm" onclick="tgl('${p}')">${o?'Fermer la liste':'＋ Choisir des rôles'}</button></div>${o?`<div class="rl"><input placeholder="Rechercher un rôle…" oninput="const q=this.value.toLowerCase();this.parentNode.querySelectorAll('label').forEach(l=>l.style.display=l.dataset.n.includes(q)?'':'none')">${G.roles.map(r=>`<label class="ck" data-n="${E(r.name.toLowerCase())}"><input type="checkbox" data-id="${r.id}" ${a.includes(r.id)?'checked':''} onchange="tog('${p}','${r.id}',this.checked)"><span style="color:${r.color}">${E(r.name)}</span></label>`).join('')}</div>`:''}</div>`}
+function tgl(p){OPEN=OPEN==p?'':p;const y=scrollY;render();scrollTo(0,y)}
+function tog(p,id,on){const a=(get(p)||[]).filter(x=>x!=id);if(on)a.push(id);set(p,a);$('#'+rid(p)+'c').innerHTML=chipsH(p)}
+function rm(p,id){set(p,(get(p)||[]).filter(x=>x!=id));$('#'+rid(p)+'c').innerHTML=chipsH(p);document.querySelectorAll('#'+rid(p)+' .rl input[type=checkbox]').forEach(i=>{if(i.dataset.id==id)i.checked=false})}
 function tTickets(){const c=G.conf;return `
 <div class="card"><h3>Général</h3><div class="grid">${pick('ticket_category','Catégorie des tickets',G.categories)}<div><label>Rôles staff (voient tous les tickets)</label>${chips('staff_roles')}</div></div></div>
 <div class="card"><h3>Raisons <small>— affichées dans le menu déroulant du panneau</small></h3>
 ${c.ticket_reasons.map((r,i)=>`<div class="reason"><div class="grid3">${inp('ticket_reasons.'+i+'.emoji','Émoji')}${inp('ticket_reasons.'+i+'.label','Nom de la raison')}${inp('ticket_reasons.'+i+'.description','Description')}</div>
-<label>Rôles qui peuvent voir et gérer les tickets de cette raison</label>${chips('ticket_reasons.'+i+'.roles')}<button class="ghost" onclick="G.conf.ticket_reasons.splice(${i},1);render()">Supprimer</button></div>`).join('')||'<p class="req">Aucune raison : le panneau affichera « Support ».</p>'}
-<button class="ghost" onclick="G.conf.ticket_reasons.push({id:'',label:'Nouvelle raison',emoji:'❓',description:'',roles:[]});render()">+ Ajouter une raison</button></div>
+<label>Rôles qui peuvent voir et gérer les tickets de cette raison</label>${chips('ticket_reasons.'+i+'.roles')}<button class="ghost" onclick="rsDel(${i})">Supprimer</button></div>`).join('')||'<p class="req">Aucune raison : le panneau affichera « Support ».</p>'}
+<button class="ghost" onclick="rsAdd()">+ Ajouter une raison</button></div>
 <div class="card"><h3>Apparence</h3>${inp('ticket_style.panel_title','Titre du panneau')}${inp('ticket_style.panel_description','Description du panneau',{a:5})}<div class="grid">${inp('ticket_style.panel_color','Couleur (#hex)')}${inp('ticket_style.select_placeholder','Texte du menu')}${img('ticket_style.panel_image','Grande image du panneau')}${inp('ticket_style.panel_footer','Pied de page')}</div>
 ${inp('ticket_style.ticket_title','Titre du message dans le ticket')}${inp('ticket_style.ticket_description','Message d\'accueil du ticket',{a:5})}<div class="grid">${inp('ticket_style.ticket_color','Couleur du ticket')}${img('ticket_style.ticket_image','Image dans le ticket')}</div><p class="req">Variables : {user} {server} {number}</p></div>
 <div class="card"><h3>Publier le panneau</h3><label>Salon<select id="pch">${G.channels.map(x=>`<option value="${x.id}">${E(x.name)}</option>`).join('')}</select></label><button onclick="publish()">Enregistrer et envoyer le panneau</button></div>
-<button onclick="save('tickets')">Enregistrer</button>`}
+`}
 const img=(p,l)=>{const v=get(p)||'',h=v.startsWith('http');return `<label>${l}${h?`<img class="pv" src="${E(v)}">`:''}<span class="up"><input type="file" accept="image/png,image/jpeg,image/gif,image/webp" onchange="up('${p}',this)">${h?`<button class="ghost" onclick="set('${p}','');render()">Retirer</button>`:''}</span></label>`};
 async function up(p,el){const f=el.files[0];if(!f)return;if(f.size>2097152){toast('❌ 2 Mo maximum',1);return}
  try{const r=await fetch(`/api/g/${GID}/upload`,{method:'POST',headers:{'X-CSRF-Token':ME.csrf,'Content-Type':'application/octet-stream'},body:f});const j=await r.json();if(!r.ok)throw new Error(j.error);set(p,j.url);render();toast('✅ Image importée')}catch(e){toast('❌ '+e.message,1)}}
@@ -418,24 +522,32 @@ const thumb=(p,l,av)=>{const v=get(p)||'';const o=[['avatar','Avatar du membre']
 function tWelcome(){return `<div class="card"><h3>Message de bienvenue <small>— style Koya</small></h3>${chk('welcome.enabled','Activer')}${pick('welcome.channel','Salon de bienvenue',G.channels)}${inp('welcome.content','Texte au-dessus (ex : {user})')}${inp('welcome.title','Titre')}${inp('welcome.description','Description',{a:5})}<div class="grid">${inp('welcome.color','Couleur (#hex)')}${inp('welcome.footer','Pied de page')}</div>${img('welcome.image','Grande image de l\'embed')}${thumb('welcome.thumbnail','Petite image',true)}<p class="req">Variables : {user} {user.name} {server} {count} {created} {inviter} {inviter.name} {inviter.total}</p></div>
 <div class="card"><h3>Carte de bienvenue <small>— image générée avec l'avatar du membre</small></h3>${chk('welcome.card_enabled','Envoyer la carte')}${img('welcome.card_bg','Image de fond (sinon fond Eclipse)')}<div class="grid">${inp('welcome.card_title','Petit titre')}${inp('welcome.card_subtitle','Sous-titre')}</div></div>
 <div class="card"><h3>Message privé</h3>${chk('welcome.dm_enabled','Envoyer un MP au nouveau membre')}${inp('welcome.dm_title','Titre')}${inp('welcome.dm_description','Description',{a:3})}</div>
-<div class="card"><h3>Départ</h3>${chk('welcome.leave_enabled','Annoncer les départs')}${pick('welcome.leave_channel','Salon',G.channels)}${inp('welcome.leave_title','Titre')}${inp('welcome.leave_description','Description',{a:3})}${inp('welcome.leave_color','Couleur')}</div><button onclick="save('welcome')">Enregistrer</button>`}
-function tAuto(){return `<div class="card"><h3>Rôles automatiques</h3><p class="req">Donnés à chaque arrivée. Les rôles au-dessus du bot ou avec des permissions sensibles sont refusés.</p><label>Pour les membres</label>${chips('welcome.autoroles')}<label>Pour les bots</label>${chips('welcome.bot_roles')}</div><button onclick="save('welcome')">Enregistrer</button>`}
+<div class="card"><h3>Départ</h3>${chk('welcome.leave_enabled','Annoncer les départs')}${pick('welcome.leave_channel','Salon',G.channels)}${inp('welcome.leave_title','Titre')}${inp('welcome.leave_description','Description',{a:3})}${inp('welcome.leave_color','Couleur')}</div>`}
+function tAuto(){return `<div class="card"><h3>Rôles automatiques</h3><p class="req">Donnés à chaque arrivée. Les rôles au-dessus du bot ou avec des permissions sensibles sont refusés.</p><label>Pour les membres</label>${chips('welcome.autoroles')}<label>Pour les bots</label>${chips('welcome.bot_roles')}</div>`}
 const MOD={antispam:'Anti-spam',antilink:'Anti-liens',anticaps:'Anti-majuscules',antimention:'Anti-mentions de masse',antiraid:'Anti-raid'};
-function tProtect(){return `<div class="card"><h3>Protections automatiques</h3>${Object.entries(MOD).map(([k,n])=>`<label>${n}<select onchange="set('modules.${k}',this.value)">${[['off','⚫ Désactivé'],['faible','🟢 Faible'],['moyen','🟡 Moyen'],['fort','🔴 Fort']].map(o=>`<option value="${o[0]}" ${get('modules.'+k)==o[0]?'selected':''}>${o[1]}</option>`).join('')}</select></label>`).join('')}</div><button onclick="save('protect')">Enregistrer</button>`}
+function tProtect(){return `<div class="card"><h3>Protections automatiques</h3>${Object.entries(MOD).map(([k,n])=>`<label>${n}<select onchange="set('modules.${k}',this.value)">${[['off','⚫ Désactivé'],['faible','🟢 Faible'],['moyen','🟡 Moyen'],['fort','🔴 Fort']].map(o=>`<option value="${o[0]}" ${get('modules.'+k)==o[0]?'selected':''}>${o[1]}</option>`).join('')}</select></label>`).join('')}</div>`}
 function tInvites(){return `<div class="card"><h3>Anti-fake</h3>${chk('invites.config.enabled','Suivi des invitations')}${chk('invites.config.similar_check','Détecter les pseudos similaires à l\'inviteur')}<div class="grid">${inp('invites.config.min_age_days','Âge minimum du compte (jours)')}${inp('invites.config.similarity','Seuil de ressemblance (50-100 %)')}</div></div>
-<div class="card"><h3>Classement</h3>${inp('invites.style.title','Titre')}${inp('invites.style.description','Description',{a:3})}${inp('invites.style.line','Format d\'une ligne',{a:3})}<div class="grid">${inp('invites.style.color','Couleur')}${inp('invites.style.footer','Pied de page')}</div>${img('invites.style.image','Grande image')}${thumb('invites.style.thumbnail','Petite image',false)}<p class="req">Variables : {rank} {user} {total} {regular} {left} {fake} {bonus} {server} {page} {pages}</p></div><button onclick="save('invites')">Enregistrer</button>`}
-function tGeneral(){return `<div class="card"><h3>Général</h3><div class="grid">${pick('log_channel','Salon de logs',G.channels)}<div><label>Rôles staff</label>${chips('staff_roles')}</div></div></div><button onclick="save('general')">Enregistrer</button>`}
+<div class="card"><h3>Classement</h3>${inp('invites.style.title','Titre')}${inp('invites.style.description','Description',{a:3})}${inp('invites.style.line','Format d\'une ligne',{a:3})}<div class="grid">${inp('invites.style.color','Couleur')}${inp('invites.style.footer','Pied de page')}</div>${img('invites.style.image','Grande image')}${thumb('invites.style.thumbnail','Petite image',false)}<p class="req">Variables : {rank} {user} {total} {regular} {left} {fake} {bonus} {server} {page} {pages}</p></div>`}
+function tGeneral(){return `<div class="card"><h3>Général</h3><div class="grid">${pick('log_channel','Salon de logs',G.channels)}<div><label>Rôles staff</label>${chips('staff_roles')}</div></div></div>`}
 function tPerms(){return `<div class="card"><h3>Permissions des commandes</h3><p class="req">Sans rôle, la commande garde sa permission Discord par défaut. Avec des rôles, <b>seuls ces rôles</b> (et les administrateurs) peuvent l'utiliser.</p>
 <input placeholder="Rechercher une commande…" style="width:100%;margin-bottom:12px" onkeyup="const q=this.value.toLowerCase();document.querySelectorAll('tr[data-n]').forEach(r=>r.style.display=r.dataset.n.includes(q)?'':'none')">
-<table>${G.commands.map(c=>`<tr data-n="${E(c.name)}"><td style="width:42%"><code>/${E(c.name)}</code><br><span class="req">${E(c.desc)}${c.req?' · défaut : '+E(c.req):''}</span></td><td>${(G.conf.perms[c.name]||(G.conf.perms[c.name]=[]),chips('perms.'+c.name))}</td></tr>`).join('')}</table></div><button onclick="save('perms')">Enregistrer</button>`}
-async function save(s){const c=G.conf;const B={tickets:{ticket_category:c.ticket_category,staff_roles:c.staff_roles,style:c.ticket_style,reasons:c.ticket_reasons},welcome:c.welcome,perms:c.perms,protect:c.modules,invites:c.invites,general:{log_channel:c.log_channel,staff_roles:c.staff_roles}};
- try{await J(`/api/g/${GID}/${s}`,B[s]);toast('✅ Enregistré')}catch(e){toast('❌ '+e.message,1)}}
-async function publish(){await save('tickets');try{await J(`/api/g/${GID}/panel`,{channel:$('#pch').value});toast('✅ Panneau envoyé')}catch(e){toast('❌ '+e.message,1)}}
-function render(){const T={tickets:['🎫','Tickets',tTickets],welcome:['👋','Bienvenue',tWelcome],perms:['🔐','Permissions',tPerms],autoroles:['🏷️','Rôles auto',tAuto],protect:['🛡️','Protections',tProtect],invites:['📨','Invitations',tInvites],general:['⚙️','Général',tGeneral]};
- $('#app').innerHTML=`<div class="layout"><aside><div class="gh">${G.icon?`<img src="${G.icon}">`:''}<b>${E(G.name)}</b></div>${Object.entries(T).map(([k,[i,n]])=>`<a class="${k==TAB?'on':''}" onclick="TAB='${k}';render()">${i} ${n}</a>`).join('')}<a onclick="servers()">← Serveurs</a></aside><section>${T[TAB][2]()}</section></div>`}
-async function openGuild(id){GID=id;G=await J('/api/g/'+id);TAB='tickets';render()}
-function servers(){$('#app').innerHTML=`<div class="wrap"><h2>Tes serveurs</h2><div class="cards">${ME.guilds.map(g=>`<a class="gc" onclick="openGuild('${g.id}')">${g.icon?`<img src="${g.icon}">`:`<i>${E(g.name[0])}</i>`}<b>${E(g.name)}</b><span>Configurer →</span></a>`).join('')}<a class="gc" href="${ME.invite}" target="_blank"><i>+</i><b>Ajouter le bot</b><span>Inviter sur un serveur</span></a></div></div>`}
+<table>${G.commands.map(c=>`<tr data-n="${E(c.name)}"><td style="width:42%"><code>/${E(c.name)}</code><br><span class="req">${E(c.desc)}${c.req?' · défaut : '+E(c.req):''}</span></td><td>${(G.conf.perms[c.name]||(G.conf.perms[c.name]=[]),chips('perms.'+c.name))}</td></tr>`).join('')}</table></div>`}
+const BODY=s=>{const c=G.conf;return{tickets:{ticket_category:c.ticket_category,staff_roles:c.staff_roles,style:c.ticket_style,reasons:c.ticket_reasons},welcome:c.welcome,perms:c.perms,protect:c.modules,invites:c.invites,general:{log_channel:c.log_channel,staff_roles:c.staff_roles}}[s]};
+async function saveAll(){for(const s of [...DIRTY]){try{await J(`/api/g/${GID}/${s}`,BODY(s));DIRTY.delete(s)}catch(e){toast('❌ '+e.message,1);bar();return false}}
+ LS('ec_d_'+GID,null);DRAFTMSG=false;bar();toast('✅ Enregistré');return true}
+function bar(){const b=$('#bar');b.className=DIRTY.size?'show':'';b.innerHTML=DIRTY.size?`<span>⚠️ Modifications non enregistrées</span><div><button class="ghost" onclick="cancel()">Annuler</button><button onclick="saveAll()">Enregistrer</button></div>`:''}
+function rsAdd(){G.conf.ticket_reasons.push({id:'',label:'Nouvelle raison',emoji:'❓',description:'',roles:[]});set('ticket_reasons',G.conf.ticket_reasons);render()}
+function rsDel(i){G.conf.ticket_reasons.splice(i,1);set('ticket_reasons',G.conf.ticket_reasons);render()}
+async function publish(){if(!await saveAll())return;try{await J(`/api/g/${GID}/panel`,{channel:$('#pch').value});toast('✅ Panneau envoyé')}catch(e){toast('❌ '+e.message,1)}}
+const NAV={tickets:['🎫','Tickets',tTickets],welcome:['👋','Bienvenue',tWelcome],perms:['🔐','Permissions',tPerms],autoroles:['🏷️','Rôles auto',tAuto],protect:['🛡️','Protections',tProtect],invites:['📨','Invitations',tInvites],general:['⚙️','Général',tGeneral]};
+function render(){LS('ec_last',{gid:GID,tab:TAB});
+ $('#app').innerHTML=`<div class="layout"><aside><div class="gh">${G.icon?`<img src="${G.icon}">`:`<i>${E(G.name[0])}</i>`}<span>${E(G.name)}</span></div>${Object.entries(NAV).map(([k,[i,n]])=>`<a class="${k==TAB?'on':''}" onclick="TAB='${k}';OPEN='';render();scrollTo(0,0)"><i>${i}</i><span>${n}</span></a>`).join('')}<a class="back" onclick="leave()"><i>←</i><span>Serveurs</span></a></aside><section>${DRAFTMSG?'<div class="note">📝 Brouillon non enregistré restauré. <a onclick="cancel()">Abandonner</a></div>':''}${NAV[TAB][2]()}</section></div>`;bar()}
+async function openGuild(id,tab){GID=id;G=await J('/api/g/'+id);TAB=tab||'tickets';DIRTY=new Set();DRAFTMSG=false;OPEN='';const dr=LS('ec_d_'+id);if(dr&&dr.dirty&&dr.dirty.length){G.conf=dr.conf;DIRTY=new Set(dr.dirty);DRAFTMSG=true}render()}
+async function cancel(){LS('ec_d_'+GID,null);await openGuild(GID,TAB)}
+function leave(){LS('ec_last',null);DIRTY=new Set();bar();servers()}
+function servers(){$('#app').innerHTML=`<div class="wrap"><h2>Tes serveurs</h2><div class="cards">${ME.guilds.map(g=>`<a class="gc" onclick="openGuild('${g.id}')">${g.icon?`<img src="${g.icon}">`:`<i>${E(g.name[0])}</i>`}<b>${E(g.name)}</b><span>Configurer →</span></a>`).join('')}<a class="gc" href="${ME.invite}" target="_blank"><i>＋</i><b>Ajouter le bot</b><span>Inviter sur un serveur</span></a></div></div>`}
 (async()=>{ME=await J('/api/me');
- if(!ME.user){$('#app').innerHTML=`<div class="hero"><div class="eclipse"></div><h1>ECLIPSE</h1><p>Configure ton bot : tickets par raisons, bienvenue, permissions précises pour chaque commande.</p>${ME.configured?'<a class="btn" href="/login">Se connecter avec Discord</a>':'<p>⚠️ Dashboard non configuré (CLIENT_ID, CLIENT_SECRET, REDIRECT_URI).</p>'}</div>`;return}
- $('#user').innerHTML=`${ME.user.avatar?`<img src="https://cdn.discordapp.com/avatars/${ME.user.id}/${ME.user.avatar}.png?size=64">`:''}${E(ME.user.name)} <a href="/logout">Déconnexion</a>`;servers()})();
+ if(!ME.user){$('#app').innerHTML=`<div class="hero"><div class="eclipse"></div><h1>ECLIPSE</h1><p>Configure ton bot en quelques clics : tickets par raisons, bienvenue, permissions précises pour chaque commande.</p>${ME.configured?'<a class="btn" href="/login">Se connecter avec Discord</a>':'<p>⚠️ Dashboard non configuré (CLIENT_ID, CLIENT_SECRET, REDIRECT_URI).</p>'}<div class="feats"><div>🎫 Tickets par raisons</div><div>👋 Bienvenue façon Koya</div><div>🔐 Permissions précises</div><div>🛡️ Protections & invitations</div></div></div>`;return}
+ $('#user').innerHTML=`${ME.user.avatar?`<img src="https://cdn.discordapp.com/avatars/${ME.user.id}/${ME.user.avatar}.png?size=64">`:''}<span class="un">${E(ME.user.name)}</span><a href="/logout">Déconnexion</a>`;servers();
+ const l=LS('ec_last');if(l&&NAV[l.tab]&&ME.guilds.some(g=>g.id==l.gid))openGuild(l.gid,l.tab).catch(()=>servers())})();
 </script></body></html>'''
