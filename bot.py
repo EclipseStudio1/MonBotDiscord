@@ -1541,7 +1541,7 @@ VERSION = "2.0.0"
 # Pour annoncer une mise à jour : ajoute une entrée (version plus grande) puis redéploie.
 # Le message part tout seul dans le salon de chaque serveur, une seule fois.
 CHANGELOG = [
-    {"version": "2.0.1", "title": "Dashboard, tickets & bienvenue",
+    {"version": "1.0.0", "title": "Dashboard, tickets & bienvenue",
      "intro": "Une grosse mise à jour pour configurer Eclipse **sans taper une seule commande**, directement depuis le site.",
      "sections": [
          ("🎛️", "Dashboard web", ["Connecte-toi avec Discord et configure tout depuis ton navigateur, même sur téléphone.",
