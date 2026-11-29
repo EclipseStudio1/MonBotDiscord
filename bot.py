@@ -158,6 +158,7 @@ def default_conf():
         "staff_roles": [],
         "ticket_counter": 0,
         "updates_channel": None,
+        "log_types": {"mod": True, "protect": True, "tickets": True, "joins": False, "leaves": False, "dashboard": True, "updates": True},
         "updates_created": False,   # évite de recréer le salon s'il est supprimé volontairement
         "ticket_style": dict(DEFAULT_STYLE),
         "ticket_reasons": [],   # [{id, label, emoji, description, roles}]
@@ -286,8 +287,17 @@ def human_duration(seconds: float) -> str:
     return " ".join(parts)
 
 
+LOG_KINDS = {"🛡️ Protection déclenchée": "protect", "🚨 Anti-raid": "protect", "🎫 Ticket ouvert": "tickets",
+             "🔒 Ticket fermé": "tickets", "🌐 Dashboard": "dashboard", "📥 Nouveau membre": "joins", "📤 Départ": "leaves",
+             "👢 Expulsion": "mod", "🔨 Bannissement": "mod", "🔇 Sourdine": "mod", "🔊 Fin de sourdine": "mod",
+             "⚠️ Avertissement": "mod", "♻️ Débannissement": "mod"}
+
+
 async def log_embed(guild: discord.Guild, conf: dict, embed: discord.Embed, file: Optional[discord.File] = None):
     if not conf["log_channel"]:
+        return
+    kind = LOG_KINDS.get(embed.title or "")
+    if kind and not conf["log_types"].get(kind, True):
         return
     channel = guild.get_channel(conf["log_channel"])
     if channel is None:
@@ -761,22 +771,45 @@ async def post_panel(channel: discord.abc.Messageable, guild: discord.Guild):
     try:
         await channel.send(embed=embed, view=TicketPanelView(style, reasons))
     except discord.HTTPException:   # émoji invalide : on retente sans émojis
-        plain = [dict(r, emoji="") for r in (reasons or [])] or None
-        await channel.send(embed=embed, view=TicketPanelView(style, plain))
+        await channel.send(embed=embed, view=TicketPanelView(dict(style, button_emoji="")))
 
 
 # ============================================================
 #  TICKETS : OUVERTURE / FERMETURE
 # ============================================================
+TICKET_COOLDOWN = {}
+
+
+def ticket_claimed(topic) -> bool:
+    parts = (topic or "").split(":")
+    return len(parts) > 3 and parts[3] == "c"
+
+
 async def open_ticket(interaction: discord.Interaction, reason_id: str = "support"):
     guild = interaction.guild
     conf = get_conf(guild.id)
 
-    for ch in guild.text_channels:
-        if (ch.topic or "").startswith(f"ticket:{interaction.user.id}"):
-            return await interaction.response.send_message(f"Tu as déjà un ticket ouvert : {ch.mention}", ephemeral=True)
+    uid = interaction.user.id
 
-    await interaction.response.defer(ephemeral=True)
+    async def say(text: str):
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=True)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
+
+    now = time.time()
+    if now - TICKET_COOLDOWN.get(uid, 0) < 8:
+        return await say("⏳ Doucement ! Patiente quelques secondes avant de rouvrir un ticket.")
+    mine = [c for c in guild.text_channels if (c.topic or "").startswith(f"ticket:{uid}:")]
+    pending = [c for c in mine if not ticket_claimed(c.topic)]
+    if pending:
+        return await say(f"⏳ Tu as déjà un ticket en attente de prise en charge : {pending[0].mention}\n"
+                         "Tu pourras en ouvrir un autre dès qu'un membre du staff l'aura pris en charge.")
+    if len(mine) >= 3:
+        return await say("🚫 Tu as déjà **3 tickets** ouverts. Ferme-en un avant d'en ouvrir un autre.")
+    TICKET_COOLDOWN[uid] = now
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True)
 
     reasons = conf["ticket_reasons"]
     reason = next((r for r in reasons if r["id"] == reason_id), None) or (reasons[0] if reasons else dict(DEFAULT_REASON))
@@ -860,23 +893,38 @@ async def close_ticket(interaction: discord.Interaction):
         pass
 
 
-class ReasonSelect(discord.ui.Select):
-    def __init__(self, style: Optional[dict] = None, reasons: Optional[list] = None):
-        style = style or DEFAULT_STYLE
+class PickReasonSelect(discord.ui.Select):
+    def __init__(self, reasons: list):
         opts = [discord.SelectOption(label=r["label"][:100], value=r["id"], description=(r.get("description") or "")[:100] or None,
-                                     emoji=r.get("emoji") or None) for r in (reasons or [DEFAULT_REASON])[:25]]
-        super().__init__(placeholder=style.get("select_placeholder") or "Choisis une raison…", options=opts, custom_id="ticket_reason")
+                                     emoji=r.get("emoji") or None) for r in reasons[:25]]
+        super().__init__(placeholder="Choisis la raison de ton ticket…", options=opts)
 
     async def callback(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(content="⏳ Création de ton ticket…", view=None)
         await open_ticket(interaction, self.values[0])
 
 
+class PickReasonView(discord.ui.View):
+    def __init__(self, reasons: list):
+        super().__init__(timeout=90)
+        self.add_item(PickReasonSelect(reasons))
+
+
 class TicketPanelView(discord.ui.View):
-    """Panneau public : menu déroulant des raisons (configuré sur le dashboard)."""
+    """Panneau public : un bouton, puis un choix de raison visible par toi seul (réutilisable à volonté)."""
 
     def __init__(self, style: Optional[dict] = None, reasons: Optional[list] = None):
         super().__init__(timeout=None)
-        self.add_item(ReasonSelect(style, reasons))
+        style = style or DEFAULT_STYLE
+        self.open_btn.label = style.get("button_label") or "Ouvrir un ticket"
+        self.open_btn.emoji = style.get("button_emoji") or None
+
+    @discord.ui.button(label="Ouvrir un ticket", emoji="🎫", style=discord.ButtonStyle.primary, custom_id="ticket_open")
+    async def open_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        reasons = get_conf(interaction.guild_id)["ticket_reasons"]
+        if len(reasons) <= 1:
+            return await open_ticket(interaction, reasons[0]["id"] if reasons else "support")
+        await interaction.response.send_message("📂 **Choisis la raison de ton ticket :**", view=PickReasonView(reasons), ephemeral=True)
 
 
 class TicketControlView(discord.ui.View):
@@ -893,6 +941,13 @@ class TicketControlView(discord.ui.View):
         button.disabled = True
         button.label = f"Pris par {interaction.user.display_name}"[:80]
         await interaction.response.edit_message(view=self)
+        parts = (interaction.channel.topic or "").split(":")
+        if parts[0] == "ticket" and not ticket_claimed(interaction.channel.topic):
+            base = (parts[:3] + ["support"] * 3)[:3]
+            try:
+                await interaction.channel.edit(topic=":".join(base + ["c"]))   # débloque un nouveau ticket pour le membre
+            except discord.HTTPException:
+                pass
         await interaction.followup.send(embed=discord.Embed(
             description=f"🙋 {interaction.user.mention} prend en charge ce ticket.", color=0x57F287))
 
@@ -1541,7 +1596,7 @@ VERSION = "2.0.0"
 # Pour annoncer une mise à jour : ajoute une entrée (version plus grande) puis redéploie.
 # Le message part tout seul dans le salon de chaque serveur, une seule fois.
 CHANGELOG = [
-    {"version": "1.0.0", "title": "Dashboard, tickets & bienvenue",
+    {"version": "2.0.0", "title": "Dashboard, tickets & bienvenue",
      "intro": "Une grosse mise à jour pour configurer Eclipse **sans taper une seule commande**, directement depuis le site.",
      "sections": [
          ("🎛️", "Dashboard web", ["Connecte-toi avec Discord et configure tout depuis ton navigateur, même sur téléphone.",
@@ -1639,9 +1694,10 @@ async def setup_updates_channel(guild: discord.Guild):
             mt = re.search(r"Eclipse Update \((\d+(?:\.\d+)*)\)", e.title or "")
             if mt:
                 seen.add(mt.group(1))
-    for entry in CHANGELOG:
-        if entry["version"] not in seen:
-            await ch.send(embed=update_embed(entry), view=dash_view())
+    if not conf["log_types"].get("updates", True):
+        return
+    for entry in [e for e in CHANGELOG if e["version"] not in seen][-3:]:
+        await ch.send(embed=update_embed(entry), view=dash_view())
 
 
 async def setup_all_updates():
