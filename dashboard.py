@@ -377,9 +377,12 @@ def init_dashboard(app, bot, get_conf, save, post_panel, default_perm, send_log)
                                             else uploaded(st[k]) if k.endswith("image") else s(st[k], n))
             reasons, used = [], set()
             for r in (d.get("reasons") or [])[:25]:
-                rid = re.sub(r"[^a-z0-9]", "", s(r.get("id"), 12).lower()) or uuid.uuid4().hex[:8]
-                if rid in used or not s(r.get("label"), 100).strip():
+                if not s(r.get("label"), 100).strip():
                     continue
+                rid = (re.sub(r"[^a-z0-9]", "", s(r.get("id"), 12).lower())
+                       or re.sub(r"[^a-z0-9]", "", s(r.get("label"), 30).lower())[:10] or uuid.uuid4().hex[:8])
+                while rid in used:
+                    rid = rid[:10] + uuid.uuid4().hex[:2]
                 used.add(rid)
                 reasons.append({"id": rid, "label": s(r.get("label"), 100), "emoji": s(r.get("emoji"), 10),
                                 "description": s(r.get("description"), 100), "roles": ids(r.get("roles"), roles)})
@@ -549,10 +552,12 @@ function tPerms(){return `<div class="card"><h3>Permissions des commandes</h3><p
 <input placeholder="Rechercher une commande…" style="width:100%;margin-bottom:12px" onkeyup="const q=this.value.toLowerCase();document.querySelectorAll('tr[data-n]').forEach(r=>r.style.display=r.dataset.n.includes(q)?'':'none')">
 <table>${G.commands.map(c=>`<tr data-n="${E(c.name)}"><td style="width:42%"><code>/${E(c.name)}</code><br><span class="req">${E(c.desc)}${c.req?' · défaut : '+E(c.req):''}</span></td><td>${(G.conf.perms[c.name]||(G.conf.perms[c.name]=[]),chips('perms.'+c.name))}</td></tr>`).join('')}</table></div>`}
 const BODY=s=>{const c=G.conf;return{tickets:{ticket_category:c.ticket_category,staff_roles:c.staff_roles,style:c.ticket_style,reasons:c.ticket_reasons},welcome:c.welcome,perms:c.perms,protect:c.modules,invites:c.invites,general:{log_channel:c.log_channel,staff_roles:c.staff_roles},logs:c.log_types}[s]};
-async function saveAll(){for(const s of [...DIRTY]){try{await J(`/api/g/${GID}/${s}`,BODY(s));DIRTY.delete(s)}catch(e){toast('❌ '+e.message,1);bar();return false}}
- LS('ec_d_'+GID,null);DRAFTMSG=false;bar();toast('✅ Enregistré');return true}
+async function saveAll(){const tk=DIRTY.has('tickets');for(const s of [...DIRTY]){try{await J(`/api/g/${GID}/${s}`,BODY(s));DIRTY.delete(s)}catch(e){toast('❌ '+e.message,1);bar();return false}}
+ if(tk){try{G.conf.ticket_reasons=(await J('/api/g/'+GID)).conf.ticket_reasons}catch(e){}}
+ LS('ec_d_'+GID,null);DRAFTMSG=false;render();toast('✅ Enregistré');return true}
 function bar(){const b=$('#bar');b.className=DIRTY.size?'show':'';b.innerHTML=DIRTY.size?`<span>⚠️ Modifications non enregistrées</span><div><button class="ghost" onclick="cancel()">Annuler</button><button onclick="saveAll()">Enregistrer</button></div>`:''}
-function rsAdd(){G.conf.ticket_reasons.push({id:'',label:'Nouvelle raison',emoji:'❓',description:'',roles:[]});set('ticket_reasons',G.conf.ticket_reasons);render()}
+const dm=(a,b)=>{for(const k in b){if(b[k]&&typeof b[k]=='object'&&!Array.isArray(b[k])&&a[k]&&typeof a[k]=='object')dm(a[k],b[k]);else a[k]=b[k]}return a};
+function rsAdd(){G.conf.ticket_reasons.push({id:Math.random().toString(16).slice(2,10),label:'Nouvelle raison',emoji:'❓',description:'',roles:[]});set('ticket_reasons',G.conf.ticket_reasons);render()}
 function rsDel(i){G.conf.ticket_reasons.splice(i,1);set('ticket_reasons',G.conf.ticket_reasons);render()}
 async function publish(){if(!await saveAll())return;try{await J(`/api/g/${GID}/panel`,{channel:$('#pch').value});toast('✅ Panneau envoyé')}catch(e){toast('❌ '+e.message,1)}}
 const ICON={tickets:'M3 9a2 2 0 0 0 0 6v3a1 1 0 0 0 1 1h16a1 1 0 0 0 1-1v-3a2 2 0 0 1 0-6V6a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1z M13 5v14',welcome:'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M19 8v6 M22 11h-6',autoroles:'M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L2 12V2h10l8.6 8.6a2 2 0 0 1 0 2.8z M7 7h.01',invites:'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M22 6l-10 7L2 6',perms:'M5 11h14a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1z M8 11V7a4 4 0 0 1 8 0v4',protect:'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z',logs:'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M8 13h8 M8 17h6',general:'M4 21v-7 M4 10V3 M12 21v-9 M12 8V3 M20 21v-5 M20 12V3 M1 14h6 M9 8h6 M17 16h6',back:'M19 12H5 M12 19l-7-7 7-7',globe:'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M2 12h20 M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20z',bolt:'M13 2L3 14h9l-1 8 10-12h-9z'};
@@ -564,7 +569,7 @@ const GROUPS=[['Communauté',['tickets','welcome','autoroles','invites']],['Séc
 function render(){LS('ec_last',{gid:GID,tab:TAB});
  const nv=k=>`<a class="${k==TAB?'on':''}" onclick="TAB='${k}';OPEN='';render();scrollTo(0,0)">${ic(NAV[k][0])}<span>${NAV[k][1]}</span></a>`;
  $('#app').innerHTML=`<div class="layout"><aside><div class="gh">${G.icon?`<img src="${G.icon}">`:`<i>${E(G.name[0])}</i>`}<span>${E(G.name)}</span></div>${GROUPS.map(([g,ks])=>`<div class="gl">${g}</div>${ks.map(nv).join('')}`).join('')}<a class="back" onclick="leave()">${ic('back')}<span>Serveurs</span></a></aside><section>${DRAFTMSG?'<div class="note">📝 Brouillon non enregistré restauré. <a onclick="cancel()">Abandonner</a></div>':''}<div class="ph"><div class="pi">${ic(NAV[TAB][0])}</div><div><h2>${NAV[TAB][1]}</h2><p>${NAV[TAB][2]}</p></div></div>${NAV[TAB][3]()}</section></div>`;bar()}
-async function openGuild(id,tab){GID=id;$('#app').innerHTML='<div class="load"><i></i></div>';G=await J('/api/g/'+id);TAB=tab||'tickets';DIRTY=new Set();DRAFTMSG=false;OPEN='';const dr=LS('ec_d_'+id);if(dr&&dr.dirty&&dr.dirty.length){G.conf=dr.conf;DIRTY=new Set(dr.dirty);DRAFTMSG=true}render()}
+async function openGuild(id,tab){GID=id;$('#app').innerHTML='<div class="load"><i></i></div>';G=await J('/api/g/'+id);TAB=tab||'tickets';DIRTY=new Set();DRAFTMSG=false;OPEN='';const dr=LS('ec_d_'+id);if(dr&&dr.dirty&&dr.dirty.length){dm(G.conf,dr.conf);DIRTY=new Set(dr.dirty);DRAFTMSG=true}render()}
 async function cancel(){LS('ec_d_'+GID,null);await openGuild(GID,TAB)}
 function leave(){LS('ec_last',null);DIRTY=new Set();bar();servers()}
 function servers(){$('#app').innerHTML=`<div class="wrap"><h2>Tes serveurs</h2><p class="sub">Choisis le serveur à configurer.</p><div class="cards">${ME.guilds.map(g=>`<a class="gc" onclick="openGuild('${g.id}')">${g.icon?`<img src="${g.icon}">`:`<i>${E(g.name[0])}</i>`}<b>${E(g.name)}</b><span>Configurer →</span></a>`).join('')}<a class="gc" href="${ME.invite}" target="_blank"><i>＋</i><b>Ajouter le bot</b><span>Inviter sur un serveur</span></a></div></div>`}
