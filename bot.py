@@ -771,7 +771,7 @@ async def post_panel(channel: discord.abc.Messageable, guild: discord.Guild):
     try:
         await channel.send(embed=embed, view=TicketPanelView(style, reasons))
     except discord.HTTPException:   # émoji invalide : on retente sans émojis
-        await channel.send(embed=embed, view=TicketPanelView(dict(style, button_emoji="")))
+        await channel.send(embed=embed, view=TicketPanelView(dict(style, button_emoji=""), [dict(r, emoji="") for r in reasons] if reasons else None))
 
 
 # ============================================================
@@ -910,52 +910,60 @@ class PickReasonView(discord.ui.View):
         self.add_item(PickReasonSelect(reasons))
 
 
-class TicketPanelView(discord.ui.View):
-    """Panneau public : un bouton, puis un choix de raison visible par toi seul (réutilisable à volonté)."""
+PANEL_CHOICE = {}   # (id du message, id du membre) -> raison choisie dans le menu du panneau
+
+
+class ReasonSelect(discord.ui.Select):
+    """Menu des raisons : il mémorise le choix, c'est le bouton en dessous qui ouvre le ticket."""
 
     def __init__(self, style: Optional[dict] = None, reasons: Optional[list] = None):
-        super().__init__(timeout=None)
         style = style or DEFAULT_STYLE
-        self.open_btn.label = style.get("button_label") or "Ouvrir un ticket"
-        self.open_btn.emoji = style.get("button_emoji") or None
-
-    @discord.ui.button(label="Ouvrir un ticket", emoji="🎫", style=discord.ButtonStyle.primary, custom_id="ticket_open")
-    async def open_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        reasons = get_conf(interaction.guild_id)["ticket_reasons"]
-        if len(reasons) <= 1:
-            return await open_ticket(interaction, reasons[0]["id"] if reasons else "support")
-        await interaction.response.send_message("📂 **Choisis la raison de ton ticket :**", view=PickReasonView(reasons), ephemeral=True)
-
-
-class LegacyReasonSelect(discord.ui.Select):
-    """Anciens panneaux (menu déroulant) : ils fonctionnent encore et se transforment en bouton au premier clic."""
-
-    def __init__(self):
-        super().__init__(placeholder="Choisis la raison de ton ticket…", custom_id="ticket_reason",
-                         options=[discord.SelectOption(label="Support", value="support")])
+        opts = [discord.SelectOption(label=r["label"][:100], value=r["id"], description=(r.get("description") or "")[:100] or None,
+                                     emoji=r.get("emoji") or None) for r in (reasons or [DEFAULT_REASON])[:25]]
+        super().__init__(placeholder=style.get("select_placeholder") or "Choisis la raison de ton ticket…",
+                         options=opts, custom_id="ticket_reason", row=0)
 
     async def callback(self, interaction: discord.Interaction):
-        conf = get_conf(interaction.guild_id)
+        msg, conf = interaction.message, get_conf(interaction.guild_id)
         rid = self.values[0]
-        try:   # retrouve la raison par son nom si son identifiant a changé depuis la publication du panneau
-            opts = interaction.message.components[0].children[0].options
-            label = next(o.label for o in opts if o.value == rid)
+        try:   # retrouve la raison par son nom si l'identifiant a changé depuis la publication du panneau
+            label = next(o.label for o in msg.components[0].children[0].options if o.value == rid)
             r = next((x for x in conf["ticket_reasons"] if x["id"] == rid or x["label"] == label), None)
             if r:
                 rid = r["id"]
         except Exception:
             pass
-        try:
-            await interaction.message.edit(view=TicketPanelView(conf["ticket_style"]))
+        if len(PANEL_CHOICE) > 5000:
+            PANEL_CHOICE.clear()
+        PANEL_CHOICE[(msg.id, interaction.user.id)] = rid
+        if any(getattr(c, "custom_id", None) == "ticket_open" for row in msg.components for c in getattr(row, "children", [])):
+            return await interaction.response.defer()
+        try:   # ancien panneau (menu seul) : on lui ajoute le bouton
+            await msg.edit(view=TicketPanelView(conf["ticket_style"], conf["ticket_reasons"] or None))
         except discord.HTTPException:
             pass
-        await open_ticket(interaction, rid)
+        await interaction.response.send_message("✅ Raison enregistrée. Clique maintenant sur **Ouvrir un ticket** sous le menu.", ephemeral=True)
 
 
-class LegacyPanelView(discord.ui.View):
-    def __init__(self):
+class TicketPanelView(discord.ui.View):
+    """Panneau public : 1) choisis la raison dans le menu, 2) clique sur « Ouvrir un ticket » juste en dessous."""
+
+    def __init__(self, style: Optional[dict] = None, reasons: Optional[list] = None):
         super().__init__(timeout=None)
-        self.add_item(LegacyReasonSelect())
+        style = style or DEFAULT_STYLE
+        self.add_item(ReasonSelect(style, reasons))
+        self.open_btn.label = style.get("button_label") or "Ouvrir un ticket"
+        self.open_btn.emoji = style.get("button_emoji") or None
+
+    @discord.ui.button(label="Ouvrir un ticket", emoji="🎫", style=discord.ButtonStyle.primary, custom_id="ticket_open", row=1)
+    async def open_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        reasons = get_conf(interaction.guild_id)["ticket_reasons"]
+        rid = PANEL_CHOICE.get((interaction.message.id, interaction.user.id))
+        if rid and (any(r["id"] == rid for r in reasons) or (rid == "support" and not reasons)):
+            return await open_ticket(interaction, rid)
+        if len(reasons) <= 1:
+            return await open_ticket(interaction, reasons[0]["id"] if reasons else "support")
+        await interaction.response.send_message("📂 **Choisis d'abord la raison de ton ticket :**", view=PickReasonView(reasons), ephemeral=True)
 
 
 class TicketControlView(discord.ui.View):
@@ -1598,7 +1606,6 @@ class Bot(commands.Bot):
 
     async def setup_hook(self):
         self.add_view(TicketPanelView())
-        self.add_view(LegacyPanelView())
         self.add_view(TicketControlView())
         for group in (ticket_group, invites_group, welcome_group, role_group):
             self.tree.add_command(group)
@@ -1624,7 +1631,7 @@ bot = Bot()
 # ============================================================
 #  SALON PRIVÉ « ECLIPSE » : présentation + annonces de mises à jour
 # ============================================================
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 # Pour annoncer une mise à jour : ajoute une entrée (version plus grande) puis redéploie.
 # Le message part tout seul dans le salon de chaque serveur, une seule fois.
 CHANGELOG = [
@@ -1643,13 +1650,21 @@ CHANGELOG = [
     {"version": "2.1.0", "title": "Tickets corrigés & nouveau design",
      "intro": "Cette mise à jour règle les problèmes de tickets et rend le dashboard plus agréable à utiliser.",
      "sections": [
-         ("🎫", "Tickets corrigés", ["Un **bouton « Ouvrir un ticket »** puis le choix de la raison : tu peux rouvrir la même raison autant de fois que tu veux.",
+         ("🎫", "Tickets corrigés", ["Rouvrir un ticket de la même raison fonctionne de nouveau.",
                                      "Impossible de spammer : un nouveau ticket n'est possible qu'une fois le précédent **pris en charge** (3 tickets ouverts maximum).",
                                      "Les **anciens panneaux** continuent de fonctionner et se mettent à jour tout seuls au premier clic.",
                                      "Les raisons gardent maintenant toujours le bon rôle, même après plusieurs enregistrements."]),
          ("📜", "Logs sur mesure", ["Nouvel onglet **Logs** : coche uniquement les logs que tu veux recevoir (modération, tickets, arrivées, départs, mises à jour…)."]),
          ("🎨", "Nouveau design", ["Dashboard repensé : icônes, cartes, interrupteurs, et une barre d'onglets pensée pour le téléphone."]),
          ("💾", "Réglages mémorisés", ["Le site retient ton dernier serveur et garde tes modifications non enregistrées."]),
+     ]},
+    {"version": "2.1.1", "title": "Correctif des tickets",
+     "intro": "Le panneau de tickets est plus simple à utiliser.",
+     "sections": [
+         ("🎫", "Nouveau panneau", ["**1.** Choisis ta raison dans le menu.",
+                                    "**2.** Clique sur **Ouvrir un ticket**, juste en dessous.",
+                                    "Tu peux rouvrir la même raison autant de fois que tu veux, dès que ton précédent ticket est pris en charge."]),
+         ("🔄", "Mise à jour automatique", ["Les anciens panneaux se mettent à jour tout seuls au premier clic."]),
      ]},
 ]
 CH_NAME = "🌑・eclipse_studiologs"
